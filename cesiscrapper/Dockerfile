@@ -45,7 +45,6 @@ WORKDIR /app
 # et pour régénérer les stubs sans dépendre du dépôt PlatformScrapper.
 COPY --chown=worker:worker ${PROJECT_DIR}/worker ./worker
 COPY --chown=worker:worker ${PROJECT_DIR}/proto ./proto
-COPY --chown=worker:worker ${PROJECT_DIR}/README.md ./README.md
 
 USER worker
 
