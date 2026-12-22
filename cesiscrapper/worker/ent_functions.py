@@ -19,6 +19,8 @@ from .ent_parsing import (
     extract_session_pages,
     merge_sessions,
     normalize_event,
+    parse_transcript_url,
+    pdf_text,
     resolve_page_url,
 )
 from .functions import CesiFunctions, _credentials, _elapsed_ms, _now_iso, _proxy, _push_dataset
@@ -223,10 +225,46 @@ class EntFunctions:
 
     async def read_page(self, payload: dict[str, Any], context: PlatformContext) -> dict[str, Any]:
         started = time.perf_counter()
+        transcript = parse_transcript_url(payload["url"])
+        if transcript is not None:
+            return await self._read_transcript(transcript, payload, context, started)
         url = resolve_page_url(payload["url"])
         _, proxy, cookies = await self._login(payload, context)
         page = extract_page(await self.scraper.fetch_html(url, cookies, proxy), url)
         return {"url": url, **page, "proxyUsed": bool(proxy.url), "durationMs": _elapsed_ms(started)}
+
+    async def _read_transcript(
+        self,
+        query: dict[str, str],
+        payload: dict[str, Any],
+        context: PlatformContext,
+        started: float,
+    ) -> dict[str, Any]:
+        """Texte d'un dossier de synthèse. L'URL demandée sert seulement à choisir
+        le semestre : on télécharge celle que l'ENT fournit pour le compte connecté."""
+        _, proxy, cookies = await self._login(payload, context)
+        if query.get("codePersonne") != await self._person_id(cookies, proxy):
+            raise CesiError("Seuls les dossiers du compte connecté sont lisibles.")
+        for entry in await self._semesters(cookies, proxy):
+            if str(entry.get("codeSession")) != query.get("codeSession"):
+                continue
+            for item in entry.get("semestres") or []:
+                semester = str(item.get("numeroSemestre"))
+                if semester != query.get("numeroSemestre") or not item.get("urlDossier"):
+                    continue
+                document = await self.scraper.download_file(item["urlDossier"], cookies, proxy)
+                if document.mime_type != "application/pdf":
+                    raise CesiError(f"Le dossier n'est pas un PDF (type reçu : {document.mime_type}).")
+                return {
+                    "url": item["urlDossier"],
+                    "title": f"Dossier de synthèse - {entry.get('libelleSession')} - S{semester}",
+                    "text": pdf_text(document.data),
+                    "links": [],
+                    "files": [],
+                    "proxyUsed": bool(proxy.url),
+                    "durationMs": _elapsed_ms(started),
+                }
+        raise WorkerError("Dossier introuvable : voir list_sessions.")
 
 
 def register_ent_functions(worker: WarmWorker, files: CesiFunctions) -> None:
@@ -270,7 +308,8 @@ def register_ent_functions(worker: WarmWorker, files: CesiFunctions) -> None:
         ),
         (
             "read_page",
-            "Lit une page de ent.cesi.fr : texte principal, liens et fichiers joints.",
+            "Lit une page de ent.cesi.fr : texte principal, liens et fichiers joints. Accepte aussi "
+            "l'URL d'un dossier de synthèse (/api/semestre/dossier?...) et en retourne le texte.",
             schemas.READ_PAGE_INPUT,
             schemas.READ_PAGE_OUTPUT,
             functions.read_page,

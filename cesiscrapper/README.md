@@ -81,7 +81,9 @@ Entrée : `{}`. Sortie : `notifications[]` (`title`, `url`, `category`, `author`
 
 Entrée : `{ "url": "/<session>/journal-de-bord" }`. Sortie : `title`, `text`,
 `links[]`, `files[]`. Limité aux pages `https://ent.cesi.fr` ; les chemins
-`/identification`, `/servlet`, `/api` et les URL d'action sont refusés.
+`/identification`, `/servlet`, `/api` et les URL d'action sont refusés. Seule
+exception : `/api/semestre/dossier?...` pour le compte connecté, dont le texte du
+PDF est renvoyé dans `text`.
 
 ### `list_shared_documents`
 

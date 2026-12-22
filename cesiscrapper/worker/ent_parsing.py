@@ -7,9 +7,11 @@ Fonctions pures (aucune requête réseau).
 from __future__ import annotations
 
 from datetime import date, timedelta
+from io import BytesIO
 from typing import Any
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 
+from pypdf import PdfReader
 from scrapling.parser import Adaptor
 
 from .cesi_scraper import CesiError, documents_url, extract_document_files
@@ -158,6 +160,25 @@ def extract_notifications(html: str) -> list[dict[str, Any]]:
             }
         )
     return notifications
+
+
+# ------------------------------------------------------- dossier de synthèse
+
+
+def parse_transcript_url(value: str) -> dict[str, str] | None:
+    """Paramètres d'une URL de dossier de synthèse, ou None pour toute autre URL."""
+    parsed = urlparse(urljoin(ENT_BASE + "/", (value or "").strip()))
+    if (parsed.scheme, parsed.netloc.lower(), parsed.path) != ("https", ENT_HOST, "/api/semestre/dossier"):
+        return None
+    return {key: values[-1] for key, values in parse_qs(parsed.query).items()}
+
+
+def pdf_text(data: bytes) -> str:
+    try:
+        pages = [page.extract_text() or "" for page in PdfReader(BytesIO(data)).pages]
+    except Exception as exc:  # noqa: BLE001 - pypdf lève des types variés
+        raise CesiError(f"PDF illisible : {exc}") from exc
+    return "\n".join(line.rstrip() for text in pages for line in text.split("\n") if line.strip())
 
 
 # ---------------------------------------------------------------------- page
