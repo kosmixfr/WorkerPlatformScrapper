@@ -153,8 +153,8 @@ L'image produite est `warm-cesi-worker:latest`. Le contexte de build est la
 **racine du dépôt** ; `.env`, `cookies.json` et `downloads/` sont exclus par le
 `.dockerignore` racine.
 
-> Le Dockerfile accepte aussi un build dont le contexte est directement
-> `cesiscrapper/` : ajoutez `--build-arg PROJECT_DIR=.`.
+> Le Dockerfile accepte aussi un contexte réduit à `cesiscrapper/`, sans argument
+> supplémentaire : `docker build -t warm-cesi-worker:latest cesiscrapper`.
 
 > L'image doit être visible par le daemon Docker de la machine qui héberge
 > PlatformScrapper. Sur Windows avec Bun, pensez à activer
