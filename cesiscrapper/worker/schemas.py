@@ -39,7 +39,6 @@ def _nullable(schema: JSONSchema) -> JSONSchema:
 
 _USERNAME: JSONSchema = {
     "type": "string",
-    "minLength": 1,
     "description": "Identifiant ENT CESI (ex. prenom.nom@viacesi.fr). Par défaut CESI_USERNAME (env du worker). [secret]",
     "writeOnly": True,
     "secret": True,
@@ -47,7 +46,6 @@ _USERNAME: JSONSchema = {
 
 _PASSWORD: JSONSchema = {
     "type": "string",
-    "minLength": 1,
     "description": "Mot de passe ENT CESI. Par défaut CESI_PASSWORD (env du worker). [secret]",
     "writeOnly": True,
     "secret": True,
