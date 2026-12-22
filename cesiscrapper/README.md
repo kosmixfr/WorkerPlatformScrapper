@@ -40,6 +40,48 @@ lorsque les cookies ne sont plus valides.
 | `download_shared_documents` | Télécharge les fichiers d'une session et les stocke en KV. |
 | `download_file` | Télécharge un fichier précis (`/medias/fichier/...`). |
 | `check_login` | Vérifie les identifiants CESI (accueil apprenant). |
+| `list_sessions` | Liste les sessions du compte et leurs slugs. |
+| `get_session` | Liste les rubriques d'une session. |
+| `get_schedule` | Emploi du temps entre deux dates. |
+| `download_transcript` | Dossier de synthèse (notes, PDF) d'un semestre. |
+| `list_notifications` | Notifications récentes. |
+| `read_page` | Texte, liens et fichiers d'une page de l'ENT. |
+
+Toutes acceptent `entUsername`, `entPassword` et `useHostProxy`.
+
+### `list_sessions`
+
+Entrée : `{}`. Sortie : `count`, `slugs[]`, `sessions[]` (`slug`, `label`,
+`code`, `sessionId`, `url`, `documentsUrl`, `active`, `semesters[]`). Une session
+sans site ENT a un `slug` nul mais garde ses semestres.
+
+### `get_session`
+
+Entrée : `{ "session": "<slug>" }`. Sortie : `pages[]` (`title`, `url`).
+
+### `get_schedule`
+
+Entrée : `{ "startDate": "2027-01-04", "endDate": "2027-01-31" }`. Par défaut,
+14 jours à partir d'aujourd'hui ; 366 jours maximum. Sortie : `events[]`
+(`title`, `start`, `end`, `rooms[]`, `teachers[]`, `module`, `theme`…).
+
+### `download_transcript`
+
+Entrée : `{ "semester": 3 }`, plus `sessionId` si ce numéro existe dans
+plusieurs sessions. Sortie : celle de `download_file`, plus `sessionId`,
+`session` et `semester`. Avec `storeInKv` (actif par défaut), le relevé de notes
+est accessible à quiconque détient l'URL publique signée.
+
+### `list_notifications`
+
+Entrée : `{}`. Sortie : `notifications[]` (`title`, `url`, `category`, `author`,
+`date`, `session`).
+
+### `read_page`
+
+Entrée : `{ "url": "/<session>/journal-de-bord" }`. Sortie : `title`, `text`,
+`links[]`, `files[]`. Limité aux pages `https://ent.cesi.fr` ; les chemins
+`/identification`, `/servlet`, `/api` et les URL d'action sont refusés.
 
 ### `list_shared_documents`
 
@@ -188,6 +230,12 @@ L'image produite est `warm-cesi-worker:latest`. Le contexte de build est la
    POST /api/{userId}/{instanceId}/download_shared_documents
    POST /api/{userId}/{instanceId}/download_file
    POST /api/{userId}/{instanceId}/check_login
+   POST /api/{userId}/{instanceId}/list_sessions
+   POST /api/{userId}/{instanceId}/get_session
+   POST /api/{userId}/{instanceId}/get_schedule
+   POST /api/{userId}/{instanceId}/download_transcript
+   POST /api/{userId}/{instanceId}/list_notifications
+   POST /api/{userId}/{instanceId}/read_page
    ```
 
 Les fonctions sont aussi disponibles via MCP (`cesi-worker__<fonction>`) et le
@@ -225,8 +273,8 @@ redactés par la plateforme).
 - **Fichiers** : stockés via `Set` (< 3,5 Mo) ou `SetStream` (au-delà), avec
   `content_type` réel. `download_shared_documents` / `download_file` génèrent
   une URL publique signée (`PublicUrl`) si `storeInKv` est actif.
-- **Dataset** : `cesi-shared-documents`, `cesi-document-files`, `cesi-downloads`
-  (un item par document / fichier).
+- **Dataset** : `cesi-shared-documents`, `cesi-document-files`, `cesi-downloads`,
+  `cesi-sessions` (un item par document / fichier / session).
 - **Proxy Chain** : si `useHostProxy` est vrai (défaut), le worker demande
   `platform.proxy.get()` et utilise l'URL + le jeton de la chaîne pour Chromium
   et pour `AsyncFetcher`. En cas d'indisponibilité, il tente en direct et
@@ -287,6 +335,9 @@ cesiscrapper/
     functions.py              # handlers et câblage KV/Dataset
     schemas.py                # JSON Schemas draft-07 des entrées/sorties
     cesi_scraper.py           # login WAYF/ADFS + parsing + téléchargements
+    ent_functions.py          # sessions, agenda, notes, notifications, pages
+    ent_parsing.py            # parsing associé
+    ent_schemas.py            # schémas associés
     generated/                # stubs platform_pb2 / kv_pb2
   proto/
     platform.proto            # contrat copié depuis PlatformScrapper

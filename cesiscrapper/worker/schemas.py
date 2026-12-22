@@ -66,7 +66,7 @@ _STORE_IN_KV: JSONSchema = {
 _SESSION: JSONSchema = {
     "type": "string",
     "minLength": 1,
-    "description": "Slug de session CESI, ex. cpi-a2-info-26-27-nanterre-nr6dp201 (premier segment de https://ent.cesi.fr/<session>/documents-partages). Une URL complète est aussi acceptée.",
+    "description": "Slug de session CESI, ex. cpi-a2-info-26-27-nanterre-nr6dp201 (premier segment de https://ent.cesi.fr/<session>/documents-partages). Une URL complète est aussi acceptée. Liste disponible via list_sessions.",
 }
 
 _DOCUMENT_URL: JSONSchema = {

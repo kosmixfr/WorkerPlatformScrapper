@@ -603,4 +603,8 @@ def build_worker() -> WarmWorker:
         output_schema=CHECK_LOGIN_OUTPUT,
         handler=functions.check_login,
     )
+
+    from .ent_functions import register_ent_functions  # import tardif : évite un cycle
+
+    register_ent_functions(worker, functions)
     return worker
