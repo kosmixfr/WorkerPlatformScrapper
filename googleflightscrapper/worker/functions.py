@@ -5,16 +5,21 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import time
 import uuid
 from datetime import date, timedelta
 from typing import Any
 
+from patchright.async_api import Error as PlaywrightError
+
 from .flights import CaptchaRequired, FlightBrowser
 from .platform_worker import PlatformContext, WarmWorker, WorkerError
-from .price_calendar import cheapest_dates, fetch_month, render_html, render_text
+from .price_calendar import cheapest_dates, fetch_month, render_text
 
 LOGGER = logging.getLogger("google-flights")
 DISPLAY = 99
+# La plateforme coupe un appel à 180 s : la vidéo du calendrier doit finir avant.
+CALENDAR_VIDEO_DEADLINE = 170.0
 
 
 def _string(description: str, **rules: Any) -> dict[str, Any]:
@@ -108,7 +113,7 @@ SEARCH_INPUT = _object(
         "excludeBasicEconomy": _boolean("Exclure les tarifs Basic Economy.", default=False),
         "currency": _string("Devise des prix (ISO 4217).", pattern="^[A-Z]{3}$", default="EUR"),
         "maxResults": _integer("Nombre maximal de vols.", minimum=1, maximum=30, default=10),
-        "screenshot": _boolean("Joindre une capture de la page.", default=True),
+        "video": _boolean("Joindre une vidéo (WebM) de la recherche dans le navigateur."),
         "useHostProxy": _boolean("Utiliser le proxy de l'instance.", default=True),
     },
     required=["origin", "destination", "departDate"],
@@ -138,7 +143,7 @@ SEARCH_OUTPUT = _object(
             "items": FLIGHT,
             "description": "Vols dans l'ordre de Google. En aller-retour : les vols aller.",
         },
-        "screenshotUrl": {"type": ["string", "null"], "description": "Capture, lien valable 1 h."},
+        "videoUrl": {"type": ["string", "null"], "description": "Vidéo de la recherche, lien public valable 1 h."},
     }
 )
 
@@ -156,6 +161,7 @@ CALENDAR_INPUT = _object(
             for name, rule in SEARCH_INPUT["properties"].items()
             if name not in ("departDate", "returnDate", "maxResults")
         },
+        "video": _boolean("Joindre une vidéo (WebM) de la recherche de la date la moins chère."),
     },
     required=["origin", "destination", "month"],
 )
@@ -179,7 +185,10 @@ CALENDAR_OUTPUT = _object(
         "failedDates": {"type": "array", "items": {"type": "string"}, "description": "Dates non obtenues."},
         "warning": {"type": ["string", "null"], "description": "Raison d'un calendrier incomplet."},
         "calendar": _string("Calendrier en texte ; « * » marque le moins cher."),
-        "screenshotUrl": {"type": ["string", "null"], "description": "Image du calendrier, lien valable 1 h."},
+        "videoUrl": {
+            "type": ["string", "null"],
+            "description": "Vidéo de la recherche de la date la moins chère, lien public valable 1 h.",
+        },
     }
 )
 
@@ -273,10 +282,10 @@ def build_worker() -> WarmWorker:
                 return {"server": assigned["url"], "username": assigned["token"] or "", "password": ""}
         return None
 
-    async def store_image(image: bytes, context: PlatformContext) -> str | None:
-        key = f"captures/{uuid.uuid4()}.png"
+    async def store_video(video: bytes, context: PlatformContext) -> str | None:
+        key = f"videos/{uuid.uuid4()}.webm"
         try:
-            await context.kv.set_value(key, image, content_type="image/png")
+            await context.kv.set_value(key, video, content_type="video/webm")
             # Les écritures KV de la plateforme sont bufferisées (flush ~20 ms) :
             # PublicUrl peut ne pas voir la clé immédiatement après Set.
             for attempt in range(10):
@@ -287,7 +296,7 @@ def build_worker() -> WarmWorker:
                         raise
                     await asyncio.sleep(0.2)
         except Exception:  # noqa: BLE001
-            LOGGER.warning("Capture non stockée dans le KV public", exc_info=True)
+            LOGGER.warning("Vidéo non stockée dans le KV public", exc_info=True)
         return None
 
     async def search_flights(payload: dict[str, Any], context: PlatformContext) -> dict[str, Any]:
@@ -303,10 +312,10 @@ def build_worker() -> WarmWorker:
         params = search_params(payload)
         proxy = await host_proxy(payload, context)
         try:
-            url, flights, image = await browser.search(
+            url, flights, video = await browser.search(
                 proxy=proxy,
                 max_results=payload.get("maxResults", 10),
-                screenshot=payload.get("screenshot", True),
+                video=payload.get("video", False),
                 depart_date=depart,
                 return_date=back,
                 **params,
@@ -319,7 +328,7 @@ def build_worker() -> WarmWorker:
             "currency": params["currency"],
             "count": len(flights),
             "flights": flights,
-            "screenshotUrl": await store_image(image, context) if image else None,
+            "videoUrl": await store_video(video, context) if video else None,
         }
 
     async def price_calendar(payload: dict[str, Any], context: PlatformContext) -> dict[str, Any]:
@@ -327,6 +336,7 @@ def build_worker() -> WarmWorker:
         today = date.today()
         if month < today.isoformat()[:7]:
             raise WorkerError(f"Le mois {month} est passé.")
+        started = time.monotonic()
         params = search_params(payload)
         proxy = await host_proxy(payload, context)
         prices, failed, captcha = await fetch_month(
@@ -341,10 +351,22 @@ def build_worker() -> WarmWorker:
             raise WorkerError(warning or "Aucun tarif obtenu.")
 
         currency = params["currency"]
-        image = None
-        if payload.get("screenshot", True):
-            image = await browser.render(render_html(month, prices, currency), proxy=proxy)
         best = cheapest_dates(prices)
+        video = None
+        remaining = CALENDAR_VIDEO_DEADLINE - (time.monotonic() - started)
+        if payload.get("video", False) and best and captcha is None and remaining > 5:
+            # Une page par jour : on ne filme que la recherche de la date la moins chère.
+            trip_days = payload.get("tripDays")
+            back = None
+            if trip_days is not None:
+                back = (date.fromisoformat(best[0]) + timedelta(days=trip_days)).isoformat()
+            try:
+                _, _, video = await asyncio.wait_for(
+                    browser.search(proxy=proxy, video=True, depart_date=best[0], return_date=back, **params),
+                    timeout=remaining,
+                )
+            except (asyncio.TimeoutError, RuntimeError, PlaywrightError):
+                LOGGER.warning("Vidéo du calendrier non enregistrée.", exc_info=True)
         return {
             "month": month,
             "currency": currency,
@@ -354,7 +376,7 @@ def build_worker() -> WarmWorker:
             "failedDates": failed,
             "warning": warning,
             "calendar": render_text(month, prices, currency),
-            "screenshotUrl": await store_image(image, context) if image else None,
+            "videoUrl": await store_video(video, context) if video else None,
         }
 
     async def open_desktop(_payload: dict[str, Any], context: PlatformContext) -> dict[str, Any]:
@@ -363,7 +385,7 @@ def build_worker() -> WarmWorker:
     async def test_search(_payload: dict[str, Any], context: PlatformContext) -> dict[str, Any]:
         depart = (date.today() + timedelta(days=45)).isoformat()
         result = await search_flights(
-            {"origin": "CDG", "destination": "JFK", "departDate": depart, "screenshot": False}, context
+            {"origin": "CDG", "destination": "JFK", "departDate": depart}, context
         )
         if not any(flight["price"] is not None for flight in result["flights"]):
             raise WorkerError("Aucun vol avec un prix.")
@@ -371,14 +393,14 @@ def build_worker() -> WarmWorker:
 
     worker.expose(
         "search_flights",
-        "Cherche des vols sur Google Flights avec tous les filtres (compagnies, escales, horaires, durée, prix, bagages, émissions) et renvoie prix, horaires, escales et capture.",
+        "Cherche des vols sur Google Flights avec tous les filtres (compagnies, escales, horaires, durée, prix, bagages, émissions) et renvoie prix, horaires, escales et vidéo en option.",
         SEARCH_INPUT,
         SEARCH_OUTPUT,
         search_flights,
     )
     worker.expose(
         "price_calendar",
-        "Calendrier des tarifs d'un mois : le prix le plus bas de chaque jour de départ, en données, en texte et en image.",
+        "Calendrier des tarifs d'un mois : le prix le plus bas de chaque jour de départ, en données et en texte, avec vidéo en option.",
         CALENDAR_INPUT,
         CALENDAR_OUTPUT,
         price_calendar,

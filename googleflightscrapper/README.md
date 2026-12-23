@@ -14,8 +14,8 @@ peut être résolue à la main via noVNC.
 
 | Fonction | Rôle |
 | --- | --- |
-| `search_flights` | Vols avec prix, compagnie, horaires, escales, durée et capture d'écran. |
-| `price_calendar` | Prix le plus bas de chaque jour d'un mois, en données, en texte et en image. |
+| `search_flights` | Vols avec prix, compagnie, horaires, escales, durée et vidéo en option. |
+| `price_calendar` | Prix le plus bas de chaque jour d'un mois, en données et en texte, avec vidéo en option. |
 | `open_desktop` | Lien noVNC (1 h) pour voir le navigateur en direct. |
 | `test_search` | Test planifiable : CDG → JFK dans 45 jours. |
 
@@ -35,23 +35,24 @@ l'aller-retour.
 ```
 
 `tripDays` (0-90) passe en aller-retour : retour ce nombre de jours après chaque
-départ. Passagers, classe, filtres, `currency`, `screenshot` et `useHostProxy`
+départ. Passagers, classe, filtres, `currency`, `video` et `useHostProxy`
 s'utilisent comme pour `search_flights`.
 
 La réponse contient `days` (`date`, `price`), `cheapestPrice`, `cheapestDates`,
-une grille texte `calendar` et l'image `screenshotUrl`. Dans la grille, `*` marque
+une grille texte `calendar` et `videoUrl`. Dans la grille, `*` marque
 le moins cher, `–` un jour sans vol et `?` un tarif non obtenu (ces dates sont
 aussi listées dans `failedDates`, avec `warning`).
 
 Google refuse au navigateur automatisé les appels de son propre calendrier : la
-fonction lance donc **une recherche par jour** (3 à la fois, un nouvel essai en
-cas d'erreur, plus aucune après 140 s). Un mois coûte jusqu'à 62 pages, ce qui
+fonction lance donc **une recherche par jour** (6 à la fois, un nouvel essai en
+cas d'erreur, plus aucune après 140 s). Chaque page est fermée dès que l'onglet
+« Cheapest » affiche son prix. Un mois coûte jusqu'à 62 pages, ce qui
 augmente le risque de CAPTCHA et d'erreurs « Oops » : lors d'un essai sans proxy
 ni CapSolver après de nombreuses recherches, 10 jours sur 31 seulement ont été
 obtenus.
 
 Essai sans la plateforme : `python -m worker.smoke CDG JFK 2027-01` (grille
-affichée, image dans `/tmp/google-flights.png`).
+affichée).
 
 ### Passagers et classe
 
@@ -76,7 +77,16 @@ au total, un adulte minimum par nourrisson sur les genoux), `cabin`
 | `hideSeparateAndSelfTransfer` | Masquer billets séparés et correspondances autogérées. |
 | `excludeBasicEconomy` | Exclure les tarifs Basic Economy. |
 
-Divers : `currency`, `maxResults`, `screenshot`, `useHostProxy`.
+Divers : `currency`, `maxResults`, `video`, `useHostProxy`.
+
+### Vidéo
+
+Avec `"video": true` (désactivé par défaut), la page de recherche est filmée par
+le navigateur, l'enregistrement WebM est stocké dans le KV store
+(`videos/<uuid>.webm`) et `videoUrl` donne son lien public, valable 1 h.
+`price_calendar` charge une page par jour : il ne filme que la recherche de la
+date la moins chère, relancée après le calendrier (rien si le temps manque ou si
+un CAPTCHA est apparu).
 
 ## Construction et lancement
 
@@ -97,6 +107,7 @@ puis démarrer l'instance.
 | --- | --- | --- |
 | `CAPSOLVER_API_KEY` | — | Clé API CapSolver. Absente : extension désactivée, CAPTCHA manuel via noVNC. |
 | `CAPSOLVER_TIMEOUT_SECONDS` | `120` | Délai maximal laissé à CapSolver pour résoudre un CAPTCHA. |
+| `GOOGLE_FLIGHTS_CONCURRENCY` | `6` | Pages chargées en même temps par `price_calendar`. |
 | `CAPSOLVER_EXTENSION_PATH` | `/opt/capsolver-extension` | Dossier de l'extension Chrome décompressée. |
 | `GOOGLE_FLIGHTS_PROFILE_DIR` | `/tmp/google-flights-profile` | Profil Chromium persistant (cookies, stockage de l'extension). |
 
@@ -132,9 +143,8 @@ python -m worker.smoke CDG JFK 2027-02-10
   d'échec ou de délai dépassé, `search_flights` renvoie un lien noVNC et la page
   reste ouverte pour une résolution manuelle. Le stockage et les appels à l'API
   CapSolver passent par le proxy de l'instance lorsqu'il est configuré.
-- **Capture** : si le stockage KV ou la génération de l'URL publique échoue
-  (écritures bufférisées de la plateforme), la recherche réussit quand même avec
-  `screenshotUrl: null` après quelques tentatives.
+- **Vidéo** : si l'enregistrement, le stockage KV ou la génération de l'URL
+  publique échoue, la recherche réussit quand même avec `videoUrl: null`.
 - **Fiabilité** : Google répond parfois « Oops, something went wrong » à ce
   navigateur. Le worker recharge une fois puis renvoie l'erreur.
 - **Sans interface** (`headless`), Google Flights sert une page vide : d'où Xvfb.
