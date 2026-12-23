@@ -154,6 +154,7 @@ class FlightBrowser:
                 f"--load-extension={extension}",
             ])
 
+        LOGGER.info("Lancement de Chromium Patchright (headless=False, DISPLAY=%s)", os.getenv("DISPLAY", "(défaut)"))
         context = await self._playwright.chromium.launch_persistent_context(
             str(profile),
             headless=False,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import uuid
@@ -40,7 +41,11 @@ SEARCH_INPUT = _object(
         "origin": _string("Départ : code IATA d'aéroport (ex. CDG).", pattern=AIRPORT),
         "destination": _string("Arrivée : code IATA d'aéroport (ex. JFK).", pattern=AIRPORT),
         "departDate": _string("Date de départ, AAAA-MM-JJ.", pattern=ISO_DATE),
-        "returnDate": _string("Date de retour. Absente : aller simple.", pattern=ISO_DATE),
+        "returnDate": {
+            "type": ["string", "null"],
+            "description": "Date de retour, AAAA-MM-JJ. Absente, vide ou nulle : aller simple.",
+            "pattern": r"^$|^\d{4}-\d{2}-\d{2}$",
+        },
         "adults": _integer("Nombre d'adultes.", minimum=1, maximum=9, default=1),
         "cabin": _string("Classe.", enum=["economy", "premium_economy", "business", "first"], default="economy"),
         "maxStops": _integer("Nombre maximal d'escales (0 = direct).", minimum=0, maximum=2),
@@ -95,7 +100,10 @@ def build_worker() -> WarmWorker:
         return result["url"]
 
     async def search_flights(payload: dict[str, Any], context: PlatformContext) -> dict[str, Any]:
-        depart, back = payload["departDate"], payload.get("returnDate")
+        depart = payload["departDate"]
+        raw_back = payload.get("returnDate")
+        back = raw_back.strip() if isinstance(raw_back, str) else None
+        back = back or None
         if date.fromisoformat(depart) < date.today():
             raise WorkerError(f"La date de départ {depart} est passée.")
         if back and date.fromisoformat(back) < date.fromisoformat(depart):
@@ -133,8 +141,21 @@ def build_worker() -> WarmWorker:
         screenshot_url = None
         if image:
             key = f"captures/{uuid.uuid4()}.png"
-            await context.kv.set_value(key, image, content_type="image/png")
-            screenshot_url = (await context.kv.get_public_url(key, expires_in=3600))["url"]
+            try:
+                await context.kv.set_value(key, image, content_type="image/png")
+                # Les écritures KV de la plateforme sont bufferisées (flush ~20 ms) :
+                # PublicUrl peut ne pas voir la clé immédiatement après Set.
+                for attempt in range(10):
+                    try:
+                        screenshot_url = (await context.kv.get_public_url(key, expires_in=3600))["url"]
+                        break
+                    except Exception:
+                        if attempt == 9:
+                            raise
+                        await asyncio.sleep(0.2)
+            except Exception:  # noqa: BLE001
+                LOGGER.warning("Capture non stockée dans le KV public", exc_info=True)
+                screenshot_url = None
         return {
             "url": url,
             "currency": currency,

@@ -23,6 +23,7 @@ peut être résolue à la main via noVNC.
 ```
 
 Autres champs : `adults`, `cabin`, `maxStops`, `currency`, `screenshot`, `useHostProxy`.
+`returnDate` absente, vide (`""`) ou nulle : aller simple.
 `origin` et `destination` sont des codes d'aéroport, pas de ville. En
 aller-retour, la liste contient les vols aller et le prix est celui de
 l'aller-retour.
@@ -81,6 +82,9 @@ python -m worker.smoke CDG JFK 2027-02-10
   d'échec ou de délai dépassé, `search_flights` renvoie un lien noVNC et la page
   reste ouverte pour une résolution manuelle. Le stockage et les appels à l'API
   CapSolver passent par le proxy de l'instance lorsqu'il est configuré.
+- **Capture** : si le stockage KV ou la génération de l'URL publique échoue
+  (écritures bufférisées de la plateforme), la recherche réussit quand même avec
+  `screenshotUrl: null` après quelques tentatives.
 - **Fiabilité** : Google répond parfois « Oops, something went wrong » à ce
   navigateur. Le worker recharge une fois puis renvoie l'erreur.
 - **Sans interface** (`headless`), Google Flights sert une page vide : d'où Xvfb.
