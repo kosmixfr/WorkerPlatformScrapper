@@ -156,7 +156,7 @@ CALENDAR_INPUT = _object(
             for name, rule in SEARCH_INPUT["properties"].items()
             if name not in ("departDate", "returnDate", "maxResults")
         },
-        "video": _boolean("Joindre une vidéo (WebM) de l'une des recherches du calendrier."),
+        "video": _boolean("Joindre une vidéo (WebM) du sélecteur de dates."),
     },
     required=["origin", "destination", "month"],
 )
@@ -170,7 +170,7 @@ CALENDAR_OUTPUT = _object(
             "items": _object(
                 {
                     "date": _string("Date de départ."),
-                    "price": {"type": ["integer", "null"], "description": "Prix le plus bas ; null si aucun vol."},
+                    "price": {"type": ["integer", "null"], "description": "Prix le plus bas ; null si Google n'en affiche pas."},
                 }
             ),
             "description": "Jours à venir dont le tarif a été obtenu.",
@@ -182,7 +182,7 @@ CALENDAR_OUTPUT = _object(
         "calendar": _string("Calendrier en texte ; « * » marque le moins cher."),
         "videoUrl": {
             "type": ["string", "null"],
-            "description": "Vidéo de l'une des recherches du calendrier, lien public valable 1 h.",
+            "description": "Vidéo du sélecteur de dates, lien public valable 1 h.",
         },
     }
 )
@@ -333,21 +333,20 @@ def build_worker() -> WarmWorker:
             raise WorkerError(f"Le mois {month} est passé.")
         params = search_params(payload)
         proxy = await host_proxy(payload, context)
-        prices, failed, captcha, video = await fetch_month(
-            browser,
-            month,
-            trip_days=payload.get("tripDays"),
-            proxy=proxy,
-            video=payload.get("video", False),
-            **params,
-        )
-        warning = None
-        if captcha is not None:
-            warning = await captcha_error(captcha, context)
-        elif failed:
-            warning = f"{len(failed)} date(s) sans tarif (erreur Google ou délai dépassé)."
+        try:
+            prices, failed, video = await fetch_month(
+                browser,
+                month,
+                trip_days=payload.get("tripDays"),
+                proxy=proxy,
+                video=payload.get("video", False),
+                **params,
+            )
+        except CaptchaRequired as exc:
+            raise WorkerError(await captcha_error(exc, context)) from exc
         if not prices:
-            raise WorkerError(warning or "Aucun tarif obtenu.")
+            raise WorkerError(f"Le calendrier Google Flights ne donne aucun tarif pour {month}.")
+        warning = f"{len(failed)} date(s) absente(s) du calendrier Google Flights." if failed else None
 
         currency = params["currency"]
         best = cheapest_dates(prices)
@@ -384,7 +383,7 @@ def build_worker() -> WarmWorker:
     )
     worker.expose(
         "price_calendar",
-        "Calendrier des tarifs d'un mois : le prix le plus bas de chaque jour de départ, en données et en texte, avec vidéo en option.",
+        "Calendrier des tarifs d'un mois, lu dans le sélecteur de dates de Google Flights : le prix le plus bas de chaque jour de départ, en données et en texte, avec vidéo en option.",
         CALENDAR_INPUT,
         CALENDAR_OUTPUT,
         price_calendar,

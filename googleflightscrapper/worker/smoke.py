@@ -23,11 +23,11 @@ async def main() -> int:
     browser = FlightBrowser()
     if len(depart) == 7:
         try:
-            prices, failed, captcha, _ = await fetch_month(browser, depart, origin=origin, destination=destination)
+            prices, failed, _ = await fetch_month(browser, depart, origin=origin, destination=destination)
         finally:
             await browser.close()
         print(render_text(depart, prices, "EUR"))
-        print("Dates non obtenues :", failed, captcha or "")
+        print("Dates non obtenues :", failed)
         return 0 if prices else 1
     try:
         url, flights, video = await browser.search(

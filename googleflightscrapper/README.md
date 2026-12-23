@@ -40,17 +40,17 @@ s'utilisent comme pour `search_flights`.
 
 La réponse contient `days` (`date`, `price`), `cheapestPrice`, `cheapestDates`,
 une grille texte `calendar` et `videoUrl`. Dans la grille, `*` marque
-le moins cher, `–` un jour sans vol et `?` un tarif non obtenu (ces dates sont
+le moins cher, `–` un jour sans prix et `?` une date absente du calendrier (ces dates sont
 aussi listées dans `failedDates`, avec `warning`).
 
-La fonction lit d'abord les prix dans le sélecteur de dates de Google, en une
-page. Google les refuse le plus souvent à ce navigateur (et ils peuvent différer
-de l'onglet « Cheapest » : 394 € contre 329 € lors d'un essai). Les dates sans
-prix sont alors cherchées **une par jour** (6 à la fois, un nouvel essai en cas
-d'erreur, plus aucune après 140 s). Chaque page est fermée dès que l'onglet
-« Cheapest » affiche son prix. Un mois coûte jusqu'à 63 pages, ce qui augmente le
-risque de CAPTCHA et d'erreurs « Oops » : lors d'un essai sans proxy ni CapSolver
-après de nombreuses recherches, 10 jours sur 31 seulement ont été obtenus.
+Les prix viennent du sélecteur de dates de Google Flights : **une seule page** par
+appel, sans recherche jour par jour. Ils peuvent différer de l'onglet « Cheapest »
+d'une recherche (455 € contre 323 € pour un même jour lors d'un essai).
+
+Si Google refuse ces prix au navigateur, la fonction échoue avec un message clair ;
+elle ne lance aucune recherche de remplacement. Ces refus sont fréquents dans le
+conteneur, et l'aller-retour (`tripDays`) a aussi été refusé dans un navigateur
+ordinaire où l'aller simple passait.
 
 Essai sans la plateforme : `python -m worker.smoke CDG JFK 2027-01` (grille
 affichée).
@@ -85,9 +85,7 @@ Divers : `currency`, `maxResults`, `video`, `useHostProxy`.
 Avec `"video": true` (désactivé par défaut), la page de recherche est filmée par
 le navigateur, l'enregistrement WebM est stocké dans le KV store
 (`videos/<uuid>.webm`) et `videoUrl` donne son lien public, valable 1 h.
-`price_calendar` filme le sélecteur de dates s'il donne les prix. Sinon il filme
-l'une des recherches par jour : la première réussie parmi celles qu'il filme à
-tour de rôle (en général le premier jour, pas forcément le moins cher).
+`price_calendar` filme le sélecteur de dates.
 
 ## Construction et lancement
 
@@ -108,7 +106,6 @@ puis démarrer l'instance.
 | --- | --- | --- |
 | `CAPSOLVER_API_KEY` | — | Clé API CapSolver. Absente : extension désactivée, CAPTCHA manuel via noVNC. |
 | `CAPSOLVER_TIMEOUT_SECONDS` | `120` | Délai maximal laissé à CapSolver pour résoudre un CAPTCHA. |
-| `GOOGLE_FLIGHTS_CONCURRENCY` | `6` | Pages chargées en même temps par `price_calendar`. |
 | `CAPSOLVER_EXTENSION_PATH` | `/opt/capsolver-extension` | Dossier de l'extension Chrome décompressée. |
 | `GOOGLE_FLIGHTS_PROFILE_DIR` | `/tmp/google-flights-profile` | Profil Chromium persistant (cookies, stockage de l'extension). |
 

@@ -97,13 +97,27 @@ export class SncfSession {
       }
       throw new Error(`SNCF Connect n'a pas chargé son application (statut ${response?.status() ?? "inconnu"}).`);
     }
-    // Refus des cookies non essentiels ; la bannière n'apparaît qu'une fois par profil.
-    await this.page
-      .getByRole("button", { name: "Continuer sans accepter" })
-      .click({ timeout: 3_000 })
-      .catch(() => {});
+    // La bannière de cookies reste sans réponse : rien n'est accepté, et elle ne gêne pas les appels.
+    // Ne pas attendre son bouton : absent aux visites suivantes, cette attente figeait la page.
     this.loadedAt = Date.now();
     return this.page;
+  }
+
+  /** Une page figée ne doit pas bloquer la file : on jette le navigateur et on le signale. */
+  private async guard<T>(call: Promise<T>): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("SNCF Connect ne répond pas : navigateur relancé, réessayez.")), 25_000);
+    });
+    call.catch(() => {});
+    try {
+      return await Promise.race([call, late]);
+    } catch (error) {
+      await this.close();
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** POST JSON vers l'API interne ; renvoie la réponse décodée. */
@@ -111,7 +125,7 @@ export class SncfSession {
     return this.serialize(async () => {
       for (let attempt = 0; ; attempt++) {
         const page = await this.open(proxy);
-        const { status, text } = await page.evaluate(
+        const call = page.evaluate(
           async ({ path, headers, body }) => {
             const response = await fetch(path, {
               method: "POST",
@@ -125,6 +139,7 @@ export class SncfSession {
           undefined,
           false, // monde principal : la requête passe par le `fetch` de la page.
         );
+        const { status, text } = await this.guard(call);
         if (status === 200) {
           this.blocked = false;
           return JSON.parse(text);

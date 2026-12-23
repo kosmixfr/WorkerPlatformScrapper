@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 from urllib.parse import urlsplit
 
-from patchright.async_api import BrowserContext, Locator, Page, Playwright, async_playwright
+from patchright.async_api import BrowserContext, Page, Playwright, Response, async_playwright
 from patchright.async_api import Error as PlaywrightError
 from patchright.async_api import TimeoutError as PlaywrightTimeout
 from scrapling.parser import Selector
@@ -32,9 +32,8 @@ from .url import search_url
 LOGGER = logging.getLogger("google-flights")
 
 RESULTS = '[aria-label*="Select flight"]'
-# « Cheapest from €303 ». Pendant le chargement : « from Fetching results », sans
-# prix ; ce texte reste ensuite (masqué à l'écran) devant le prix.
-CHEAPEST_PRICE = re.compile(r"from\s*(Fetching results\s*)?\D{0,5}\d")
+# Appel que la page fait à l'ouverture du sélecteur de dates.
+CALENDAR_CALL = "/GetCalendarPicker"
 MONTHS = [
     "January", "February", "March", "April", "May", "June",
     "July", "August", "September", "October", "November", "December",
@@ -88,12 +87,6 @@ def parse_flight(label: str, search_date: str) -> dict[str, Any] | None:
         "durationMinutes": hours * 60 + minutes,
         "description": text.removesuffix("Select flight").strip(),
     }
-
-
-def parse_cheapest_tab(text: str) -> int | None:
-    """Onglet « Cheapest from €303 » : le minimum, même si le vol est masqué dans la liste."""
-    match = re.search(r"from\D*?(\d[\d,]*)", " ".join(text.split()))
-    return int(match[1].replace(",", "")) if match else None
 
 
 def parse_calendar(body: str) -> dict[tuple[str, str | None], int | None] | None:
@@ -176,8 +169,8 @@ class FlightBrowser:
         profile.mkdir(parents=True, exist_ok=True)
 
         api_key, extension = self._capsolver_settings()
-        # Sans ces options, Chromium ralentit les onglets en arrière-plan : or le
-        # calendrier des tarifs en charge plusieurs à la fois.
+        # Sans ces options, Chromium ralentit les onglets en arrière-plan : or
+        # plusieurs appels peuvent être traités en même temps.
         args = [
             "--disable-dev-shm-usage",
             "--disable-background-timer-throttling",
@@ -239,15 +232,8 @@ class FlightBrowser:
             self._playwright = None
 
     @asynccontextmanager
-    async def _results_page(
-        self,
-        url: str,
-        proxy: dict[str, str] | None,
-        *,
-        price_only: bool = False,
-        video: Path | None = None,
-    ) -> AsyncIterator[Page]:
-        """Ouvre une recherche et rend la page une fois les résultats affichés.
+    async def _open_page(self, proxy: dict[str, str] | None, video: Path | None = None) -> AsyncIterator[Page]:
+        """Page vierge, fermée à la fin, sauf si un CAPTCHA reste à résoudre à la main.
 
         Avec `video`, la page est filmée dans ce fichier (WebM) jusqu'à sa fermeture.
         """
@@ -262,14 +248,6 @@ class FlightBrowser:
                     recording = True
                 except PlaywrightError:
                     LOGGER.warning("Enregistrement vidéo impossible.", exc_info=True)
-            await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
-            if urlsplit(page.url).hostname == "consent.google.com":
-                # Refus des cookies non essentiels.
-                await page.get_by_role("button", name="Reject all").first.click()
-                await page.wait_for_url(re.compile(r"/travel/flights"), timeout=30_000)
-            await self._pass_captcha(page)
-
-            await self._wait_for_results(page, price_only)
             yield page
         except CaptchaRequired:
             # On garde la page : la personne la résout dans le navigateur en direct.
@@ -288,6 +266,25 @@ class FlightBrowser:
             if not keep_open and not page.is_closed():
                 await page.close()
 
+    async def _load(self, page: Page, url: str) -> None:
+        """Charge une recherche, passe le consentement et le CAPTCHA éventuels."""
+        await page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+        await self._pass_captcha(page)
+        # La redirection vers le consentement arrive parfois après le chargement :
+        # on attend de voir laquelle des deux pages s'affiche.
+        reject = page.get_by_role("button", name="Reject all")
+        field = page.get_by_role("textbox", name="Departure")
+        try:
+            await reject.or_(field).filter(visible=True).first.wait_for(timeout=30_000)
+        except PlaywrightTimeout:
+            await self._pass_captcha(page)
+            raise RuntimeError("Google Flights ne s'est pas affiché.") from None
+        if urlsplit(page.url).hostname == "consent.google.com":
+            # Refus des cookies non essentiels.
+            await reject.first.click()
+            await page.wait_for_url(re.compile(r"/travel/flights"), timeout=30_000)
+            await self._pass_captcha(page)
+
     async def search(
         self,
         *,
@@ -300,28 +297,13 @@ class FlightBrowser:
         url = search_url(**params)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "search.webm" if video else None
-            async with self._results_page(url, proxy, video=path) as page:
+            async with self._open_page(proxy, path) as page:
+                await self._load(page, url)
+                await self._wait_for_results(page)
                 flights = parse_results(await page.content(), params["depart_date"])
             # Le fichier n'est complet qu'une fois l'enregistrement arrêté.
             recording = path.read_bytes() if path is not None and path.is_file() else None
         return url, flights[:max_results], recording
-
-    async def cheapest_price(
-        self, *, proxy: dict[str, str] | None = None, video: Path | None = None, **params: Any
-    ) -> int | None:
-        """Prix le plus bas d'une date ; None si Google ne propose aucun vol.
-
-        Avec `video`, la recherche est filmée dans ce fichier (WebM).
-        """
-        async with self._results_page(search_url(**params), proxy, price_only=True, video=video) as page:
-            flights = parse_results(await page.content(), params["depart_date"])
-            prices = [flight["price"] for flight in flights if flight["price"] is not None]
-            tab = page.get_by_role("tab", name=re.compile("Cheapest"))
-            if await tab.count():
-                cheapest = parse_cheapest_tab(await tab.first.inner_text())
-                if cheapest is not None:
-                    prices.append(cheapest)
-        return min(prices, default=None)
 
     async def calendar_prices(
         self, *, proxy: dict[str, str] | None = None, video: bool = False, **params: Any
@@ -329,40 +311,58 @@ class FlightBrowser:
         """Prix par date de départ lus dans le sélecteur de dates, en une seule page.
 
         Google y donne deux mois à partir de `depart_date` ; avec `return_date`, la
-        durée du séjour est la même pour chaque départ. Dictionnaire vide si Google
-        refuse (un seul essai : recharger n'y change rien). Avec `video`,
-        l'enregistrement WebM de la page.
+        durée du séjour est la même pour chaque départ. RuntimeError si Google refuse.
+        Avec `video`, l'enregistrement WebM de la page.
         """
         depart, back = params["depart_date"], params.get("return_date")
         stay = date.fromisoformat(back) - date.fromisoformat(depart) if back else None
-        prices: dict[str, int | None] = {}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "calendar.webm" if video else None
-            async with self._results_page(search_url(**params), proxy, video=path) as page:
-                entries = await self._open_date_picker(page)
+            async with self._open_page(proxy, path) as page:
+                # À l'écoute dès maintenant, pour ne pas manquer la réponse.
+                responses: asyncio.Queue[Response] = asyncio.Queue()
+                page.on("response", lambda r: responses.put_nowait(r) if CALENDAR_CALL in r.url else None)
+                await self._load(page, search_url(**params))
+                await self._open_date_picker(page, responses)
+                try:
+                    response = await asyncio.wait_for(responses.get(), 20)
+                except TimeoutError:
+                    raise RuntimeError("Le calendrier Google Flights n'a pas répondu.") from None
+                entries = parse_calendar(await response.text())
                 if entries is None:
-                    LOGGER.warning("Prix du sélecteur de dates refusés par Google.")
-                else:
-                    prices = {
-                        start: price
-                        for (start, end), price in entries.items()
-                        if (date.fromisoformat(end) - date.fromisoformat(start) if end else None) == stay
-                    }
-                    if path is not None:
-                        # Le temps que les prix reçus s'affichent à l'image.
-                        await page.wait_for_timeout(1_500)
-            recording = path.read_bytes() if prices and path is not None and path.is_file() else None
+                    raise RuntimeError(
+                        "Google a refusé les prix de son calendrier à ce navigateur. Réessayez plus tard."
+                    )
+                if path is not None:
+                    # Le temps que les prix reçus s'affichent à l'image.
+                    await page.wait_for_timeout(1_500)
+            recording = path.read_bytes() if path is not None and path.is_file() else None
+        prices = {
+            start: price
+            for (start, end), price in entries.items()
+            if (date.fromisoformat(end) - date.fromisoformat(start) if end else None) == stay
+        }
         return prices, recording
 
     @staticmethod
-    async def _open_date_picker(page: Page) -> dict[tuple[str, str | None], int | None] | None:
-        """Ouvre le sélecteur de dates et lit les prix que la page reçoit."""
-        try:
-            async with page.expect_response(re.compile("GetCalendarPicker"), timeout=10_000) as info:
-                await page.get_by_role("textbox", name="Departure").first.click()
-            return parse_calendar(await (await info.value).text())
-        except PlaywrightTimeout:
-            return None
+    async def _open_date_picker(page: Page, responses: asyncio.Queue[Response]) -> None:
+        """Clique sur la date de départ jusqu'à l'ouverture du sélecteur.
+
+        Le champ s'affiche avant que la page ne réagisse : un premier clic peut se perdre.
+        """
+        field = page.get_by_role("textbox", name="Departure").first
+        await field.wait_for(state="visible", timeout=30_000)
+        days = page.locator("[data-iso]").filter(visible=True).first
+        for _attempt in range(5):
+            if not responses.empty():
+                return
+            try:
+                await field.click(timeout=3_000)
+                await days.wait_for(state="visible", timeout=3_000)
+                return
+            except PlaywrightTimeout:
+                continue
+        raise RuntimeError("Le sélecteur de dates de Google Flights ne s'est pas ouvert.")
 
     async def _pass_captcha(self, page: Page) -> None:
         """Laisse CapSolver résoudre le CAPTCHA, ou exige une résolution manuelle."""
@@ -384,7 +384,7 @@ class FlightBrowser:
             ) from exc
         LOGGER.info("CAPTCHA résolu par CapSolver.")
 
-    async def _wait_for_results(self, page: Page, price_only: bool) -> None:
+    async def _wait_for_results(self, page: Page) -> None:
         results = page.locator(RESULTS).first
         # Seuls les messages réellement affichés comptent : la page en garde de masqués.
         empty = page.get_by_text(re.compile(r"^\s*No (\w+ )?flights found\s*$", re.I)).filter(visible=True)
@@ -397,31 +397,11 @@ class FlightBrowser:
                 raise RuntimeError(
                     "Google Flights n'a affiché aucun résultat. Vérifiez les codes aéroport et les dates."
                 ) from None
-            if price_only:
-                await self._wait_for_cheapest(page, failure)
-            else:
-                # Les lignes arrivent par vagues, et l'erreur de Google parfois après coup.
-                await page.wait_for_timeout(1_500)
+            # Les lignes arrivent par vagues, et l'erreur de Google parfois après coup.
+            await page.wait_for_timeout(1_500)
             if await failure.count() == 0:
                 return
             if attempt == 0:
                 await page.reload(wait_until="domcontentloaded")
                 await self._pass_captcha(page)
         raise RuntimeError("Google Flights renvoie une erreur (« Oops, something went wrong »). Réessayez plus tard.")
-
-    @staticmethod
-    async def _wait_for_cheapest(page: Page, failure: Locator) -> None:
-        """Attend le prix de l'onglet « Cheapest », chargé après la liste.
-
-        Inutile d'attendre le reste de la page : c'est le minimum de la recherche.
-        """
-        tab = page.get_by_role("tab").filter(has_text="Cheapest")
-        if await tab.count():
-            priced = tab.filter(has_text=CHEAPEST_PRICE)
-            try:
-                await priced.or_(failure).first.wait_for(state="attached", timeout=10_000)
-                return
-            except PlaywrightTimeout:
-                LOGGER.warning("Prix de l'onglet Cheapest non affiché : minimum pris dans la liste.")
-        else:
-            await page.wait_for_timeout(1_500)
