@@ -1,0 +1,68 @@
+# Worker SNCF Connect pour PlatformScrapper
+
+Worker **TypeScript** (Bun, [`@warm-scraper/container-sdk`](../.claude/skills/warm-worker/SKILL.md))
+qui garde un Chromium [Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright)
+ouvert sur sncf-connect.com, affiché sur un écran virtuel (Xvfb), et interroge
+l'API interne du site depuis cette page.
+
+## Fonctions
+
+| Fonction | Rôle |
+| --- | --- |
+| `search_trains` | Trains aller (et retour) : horaires, correspondances, prix par classe, tarifs, places restantes. |
+| `price_calendar` | Prix le plus bas de chaque jour d'un mois. |
+| `search_stations` | Villes et gares correspondant à un texte. |
+| `open_desktop` | Lien noVNC (1 h) pour voir le navigateur. |
+| `test_search` | Test planifiable : Paris → Lyon dans 21 jours. |
+
+```json
+{ "origin": "Paris", "destination": "Lyon", "date": "2027-01-16", "returnDate": "2027-01-19",
+  "passengers": [{ "type": "adult", "card": "avantage_adulte" }, { "type": "young" }] }
+```
+
+- `origin` / `destination` : ville ou gare en toutes lettres. La réponse indique le
+  lieu retenu ; en cas de doute, utiliser le libellé exact de `search_stations`.
+- `time` / `returnTime` (`HH:MM`, heure de Paris) : départ au plus tôt.
+- `maxResults` (1-60, défaut 15) par sens, `directOnly`, `useHostProxy`.
+- `passengers` (1-9) : `young` (4-29 ans), `adult` (30-59 ans), `senior` (60 ans et plus) ;
+  cartes `avantage_jeune`, `avantage_adulte`, `avantage_senior`, `liberte`.
+- Les prix sont en euros, pour **tous les voyageurs** de la recherche. Une offre
+  avec `requiresCard: true` suppose une carte que vous n'avez pas indiquée ;
+  elle n'entre pas dans `price`.
+
+`price_calendar` prend les mêmes voyageurs et `month` (`AAAA-MM`) à la place des
+dates ; un mois coûte environ 5 requêtes.
+
+## Construction et lancement
+
+```bash
+docker build -t sncf-connect-worker:latest sncfconnectscrapper
+```
+
+Sur la plateforme : créer une instance avec cette image, régler `timeoutMs` sur
+`60000`, puis la démarrer. Avec le build de la plateforme (`POST /v1/builds`),
+passer `"context": "sncfconnectscrapper"`. Aucune clé ni aucun compte SNCF ne
+sont nécessaires.
+
+Essai sans la plateforme :
+
+```bash
+docker run --rm --shm-size=256m sncf-connect-worker:latest \
+  sh start.sh bun run src/smoke.ts Paris Lyon 2027-01-16   # ou 2027-01 pour un mois
+```
+
+Vérification des types : `bun install && bun run check`.
+
+## Limites
+
+- **CAPTCHA** : SNCF Connect est protégé par DataDome. Le worker ne le contourne
+  ni ne le résout : il renvoie un lien noVNC, la page reste ouverte pour une
+  résolution à la main, puis on relance l'appel. Aucun CAPTCHA n'est apparu lors
+  des essais, faits depuis une connexion résidentielle sans proxy ; un proxy de
+  centre de données risque d'en déclencher.
+- **API interne non documentée** : SNCF peut la changer sans préavis.
+- **Calendrier** : il reprend le bandeau des 7 jours du site, qui ne donne pas
+  toujours de prix (aucun sur Brest → Nice lors des essais) : `price` vaut alors `null`.
+- Pas d'achat ni de connexion à un compte ; enfants de moins de 4 ans, animaux,
+  vélos et abonnements régionaux ne sont pas pris en charge.
+- Les conditions d'utilisation de SNCF Connect encadrent l'accès automatisé.

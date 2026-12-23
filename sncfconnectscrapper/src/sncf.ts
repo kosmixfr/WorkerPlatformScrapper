@@ -1,0 +1,156 @@
+/** Recherche de gares, de trains et de prix sur SNCF Connect. */
+
+import { addDays, fromParis, parisDateTime, parisToday } from "./dates";
+import { parseBestPrices, parseMessages, parseTrain, type DayPrice, type Train } from "./parse";
+import type { Proxy, SncfSession } from "./session";
+
+export const PASSENGER_TYPES = {
+  young: { typology: "YOUNG", displayName: "4 - 29 ans" },
+  adult: { typology: "ADULT", displayName: "30 - 59 ans" },
+  senior: { typology: "SENIOR", displayName: "60 ans et plus" },
+} as const;
+
+export const CARDS = {
+  avantage_jeune: { code: "YOUNG_PASS", label: "Carte Avantage Jeune", type: "young" },
+  avantage_adulte: { code: "WEEKEND_PASS", label: "Carte Avantage Adulte", type: "adult" },
+  avantage_senior: { code: "SENIOR_PASS", label: "Carte Avantage Senior", type: "senior" },
+  liberte: { code: "LIBERTE_PASS_FE", label: "Carte Liberté", type: null },
+} as const;
+
+export type Passenger = { type: keyof typeof PASSENGER_TYPES; card?: keyof typeof CARDS };
+
+export type Place = { id: string; label: string; type: string; region: string; codes: { type: string; value: string }[] };
+
+export type Route = { origin: Place; destination: Place; passengers: Passenger[]; directOnly: boolean; proxy?: Proxy };
+
+const fold = (text: string) =>
+  text.normalize("NFD").replace(/\p{Diacritic}/gu, "").replace(/[-\s]+/g, " ").trim().toLowerCase();
+
+export async function searchPlaces(session: SncfSession, query: string, proxy?: Proxy): Promise<Place[]> {
+  const body = { searchTerm: query, resultTypes: ["PLACE"] };
+  const response = await session.post("/bff/api/v2/autocomplete", body, proxy);
+  return (response.places ?? [])
+    .flatMap((section: any) => section.results ?? [])
+    .filter((item: any) => item.autocompleteItemType === "PLACE")
+    .map((item: any) => ({
+      id: item.id,
+      label: item.label,
+      type: item.type?.placeType ?? "",
+      region: item.description ?? "",
+      codes: item.codes ?? [],
+    }));
+}
+
+/** Libellé identique en priorité, sinon la première proposition du site (souvent la ville). */
+export async function resolvePlace(session: SncfSession, query: string, proxy?: Proxy): Promise<Place> {
+  const places = await searchPlaces(session, query, proxy);
+  const place = places.find((item) => fold(item.label) === fold(query)) ?? places[0];
+  if (!place) throw new Error(`Aucune gare ni ville trouvée pour « ${query} ».`);
+  return place;
+}
+
+function requestBody(route: Route, departure: Date): unknown {
+  const end = ({ id, label, codes }: Place) => ({ id, label, codes, geolocation: false });
+  return {
+    schedule: { outward: { date: departure.toISOString(), arrivalAt: false } },
+    mainJourney: { origin: end(route.origin), destination: end(route.destination) },
+    passengers: route.passengers.map(({ type, card }) => ({
+      id: crypto.randomUUID(),
+      discountCards: card ? [{ code: CARDS[card].code, label: CARDS[card].label, selected: true }] : [],
+      ...PASSENGER_TYPES[type],
+      withoutSeatAssignment: false,
+      hasDisability: false,
+      hasWheelchair: false,
+    })),
+    pets: [],
+    itineraryId: crypto.randomUUID(),
+    forceDisplayResults: true,
+    trainExpected: true,
+    wishBike: false,
+    strictMode: false,
+    directJourney: route.directOnly,
+    transporterLabels: [],
+    metadataY: {},
+    userNavigation: ["IS_NOT_BUSINESS"],
+  };
+}
+
+async function query(session: SncfSession, route: Route, departure: Date): Promise<any> {
+  const response = await session.post("/bff/api/v1/itineraries", requestBody(route, departure), route.proxy);
+  if (!response.longDistance) throw new Error("Format de réponse SNCF Connect non reconnu.");
+  return response.longDistance;
+}
+
+/** Instant de départ demandé, jamais dans le passé. */
+function startInstant(date: string, time: string): Date {
+  return new Date(Math.max(fromParis(`${date}T${time}`).getTime(), Date.now()));
+}
+
+const MAX_PAGES = 8;
+
+/** Trains du jour à partir de `time`, en suivant « les trajets suivants » du site. */
+export async function searchJourneys(
+  session: SncfSession,
+  route: Route,
+  date: string,
+  time: string,
+  maxResults: number,
+): Promise<{ trains: Train[]; messages: string[]; bestPrices: DayPrice[] }> {
+  const trains = new Map<string, Train>();
+  const messages = new Set<string>();
+  let bestPrices: DayPrice[] = [];
+  let departure = startInstant(date, time);
+
+  for (let page = 0; page < MAX_PAGES && trains.size < maxResults; page++) {
+    const result = await query(session, route, departure);
+    if (page === 0) bestPrices = parseBestPrices(result, parisDateTime(departure).slice(0, 10));
+    for (const message of parseMessages(result)) messages.add(message);
+    const proposals: any[] = result.proposals?.proposals ?? [];
+    if (!proposals.length && page === 0 && result.status !== "RESULTS") {
+      messages.add(`Aucun résultat (statut ${result.status}).`);
+    }
+    const before = trains.size;
+    const parsed = proposals.map(parseTrain);
+    for (const train of parsed) {
+      if (train.departure.startsWith(date)) trains.set(train.id, train);
+    }
+    // `changeDay: false` : il reste des trains le même jour.
+    const next = result.proposals?.pagination?.next;
+    const last = parsed.at(-1);
+    if (!next || next.changeDay || !last) break;
+    const following = fromParis(last.departure);
+    departure =
+      trains.size > before && following > departure ? following : new Date(departure.getTime() + 30 * 60_000);
+    if (parisDateTime(departure).slice(0, 10) !== date) break;
+  }
+  return { trains: [...trains.values()].slice(0, maxResults), messages: [...messages], bestPrices };
+}
+
+/** Prix le plus bas de chaque jour d'un mois : une recherche couvre 7 jours. */
+export async function monthPrices(
+  session: SncfSession,
+  route: Route,
+  month: string,
+): Promise<{ days: DayPrice[]; failedDates: string[] }> {
+  const today = parisToday();
+  const wanted: string[] = [];
+  for (let date = `${month}-01`; date.startsWith(month); date = addDays(date, 1)) {
+    if (date >= today) wanted.push(date);
+  }
+  const prices = new Map<string, number | null>();
+  const failedDates: string[] = [];
+
+  while (true) {
+    const first = wanted.find((date) => !prices.has(date) && !failedDates.includes(date));
+    if (!first) break;
+    // Centré 3 jours plus loin, le bandeau commence à la première date manquante.
+    const centre = addDays(first, 3);
+    const departure = startInstant(centre, "00:00");
+    const result = await query(session, route, departure);
+    for (const day of parseBestPrices(result, centre)) {
+      if (wanted.includes(day.date)) prices.set(day.date, day.price);
+    }
+    if (!prices.has(first)) failedDates.push(first);
+  }
+  return { days: [...prices].sort().map(([date, price]) => ({ date, price })), failedDates };
+}
