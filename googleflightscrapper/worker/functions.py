@@ -24,6 +24,19 @@ def _integer(description: str, **rules: Any) -> dict[str, Any]:
     return {"type": "integer", "description": description, **rules}
 
 
+def _boolean(description: str, default: bool = False) -> dict[str, Any]:
+    return {"type": "boolean", "description": description, "default": default}
+
+
+def _code_list(description: str, pattern: str) -> dict[str, Any]:
+    return {
+        "type": "array",
+        "description": description,
+        "items": {"type": "string", "pattern": pattern},
+        "maxItems": 20,
+    }
+
+
 def _object(properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
     return {
         "type": "object",
@@ -34,6 +47,7 @@ def _object(properties: dict[str, Any], required: list[str] | None = None) -> di
 
 
 AIRPORT = "^[A-Za-z]{3}$"
+AIRLINE = "^[A-Za-z0-9_]{2,20}$"
 ISO_DATE = r"^\d{4}-\d{2}-\d{2}$"
 
 SEARCH_INPUT = _object(
@@ -47,12 +61,54 @@ SEARCH_INPUT = _object(
             "pattern": r"^$|^\d{4}-\d{2}-\d{2}$",
         },
         "adults": _integer("Nombre d'adultes.", minimum=1, maximum=9, default=1),
+        "children": _integer("Nombre d'enfants (2 à 11 ans).", minimum=0, maximum=8, default=0),
+        "infantsInSeat": _integer("Nombre de nourrissons avec siège.", minimum=0, maximum=8, default=0),
+        "infantsOnLap": _integer("Nombre de nourrissons sur les genoux (au plus un par adulte).", minimum=0, maximum=8, default=0),
         "cabin": _string("Classe.", enum=["economy", "premium_economy", "business", "first"], default="economy"),
-        "maxStops": _integer("Nombre maximal d'escales (0 = direct).", minimum=0, maximum=2),
+        "maxStops": _integer(
+            "Nombre maximal d'escales par trajet (0 = direct, 1 = 1 escale max, 2 = 2 escales max).",
+            minimum=0,
+            maximum=2,
+        ),
+        "airlines": _code_list(
+            "Compagnies à inclure : codes IATA (ex. AF, DL) ou alliances (ONEWORLD, SKYTEAM, STAR_ALLIANCE).",
+            AIRLINE,
+        ),
+        "excludeAirlines": _code_list(
+            "Compagnies à exclure : codes IATA ou alliances (ONEWORLD, SKYTEAM, STAR_ALLIANCE).",
+            AIRLINE,
+        ),
+        "connectingAirports": _code_list(
+            "Aéroports d'escale autorisés (codes IATA, ex. AMS, CDG).",
+            AIRPORT,
+        ),
+        "excludeConnectingAirports": _code_list(
+            "Aéroports d'escale à exclure (codes IATA, ex. IST, FRA).",
+            AIRPORT,
+        ),
+        "earliestDepartureHour": _integer("Heure locale de départ minimale (0-23, incluse).", minimum=0, maximum=23),
+        "latestDepartureHour": _integer("Heure locale de départ maximale (0-23, incluse).", minimum=0, maximum=23),
+        "earliestArrivalHour": _integer("Heure locale d'arrivée minimale (0-23, incluse).", minimum=0, maximum=23),
+        "latestArrivalHour": _integer("Heure locale d'arrivée maximale (0-23, incluse).", minimum=0, maximum=23),
+        "maxDurationMinutes": _integer(
+            "Durée totale maximale du trajet, en minutes (ex. 720 = 12 h).",
+            minimum=1,
+            maximum=10080,
+        ),
+        "minLayoverMinutes": _integer("Durée minimale d'escale, en minutes.", minimum=0, maximum=10080),
+        "maxLayoverMinutes": _integer("Durée maximale d'escale, en minutes.", minimum=0, maximum=10080),
+        "lessEmissionsOnly": _boolean("N'afficher que les vols à émissions réduites.", default=False),
+        "maxPrice": _integer("Prix maximal affiché, dans la devise choisie.", minimum=1, maximum=100000000),
+        "carryOnBags": _integer("Nombre de bagages cabine à inclure dans les prix.", minimum=0, maximum=9, default=0),
+        "checkedBags": _integer("Nombre de bagages en soute à inclure dans les prix.", minimum=0, maximum=9, default=0),
+        "hideSeparateAndSelfTransfer": _boolean(
+            "Masquer les billets séparés et les correspondances autogérées.", default=False
+        ),
+        "excludeBasicEconomy": _boolean("Exclure les tarifs Basic Economy.", default=False),
         "currency": _string("Devise des prix (ISO 4217).", pattern="^[A-Z]{3}$", default="EUR"),
         "maxResults": _integer("Nombre maximal de vols.", minimum=1, maximum=30, default=10),
-        "screenshot": {"type": "boolean", "description": "Joindre une capture de la page.", "default": True},
-        "useHostProxy": {"type": "boolean", "description": "Utiliser le proxy de l'instance.", "default": True},
+        "screenshot": _boolean("Joindre une capture de la page.", default=True),
+        "useHostProxy": _boolean("Utiliser le proxy de l'instance.", default=True),
     },
     required=["origin", "destination", "departDate"],
 )
@@ -109,6 +165,36 @@ def build_worker() -> WarmWorker:
         if back and date.fromisoformat(back) < date.fromisoformat(depart):
             raise WorkerError("La date de retour précède la date de départ.")
 
+        adults = int(payload.get("adults", 1))
+        children = int(payload.get("children", 0))
+        infants_in_seat = int(payload.get("infantsInSeat", 0))
+        infants_on_lap = int(payload.get("infantsOnLap", 0))
+        if adults + children + infants_in_seat + infants_on_lap > 9:
+            raise WorkerError("Le nombre total de passagers ne peut pas dépasser 9.")
+        if infants_on_lap > adults:
+            raise WorkerError("Il faut au moins un adulte par nourrisson sur les genoux.")
+
+        earliest_departure = payload.get("earliestDepartureHour")
+        latest_departure = payload.get("latestDepartureHour")
+        earliest_arrival = payload.get("earliestArrivalHour")
+        latest_arrival = payload.get("latestArrivalHour")
+        if (
+            earliest_departure is not None
+            and latest_departure is not None
+            and earliest_departure > latest_departure
+        ):
+            raise WorkerError("earliestDepartureHour doit être inférieur ou égal à latestDepartureHour.")
+        if (
+            earliest_arrival is not None
+            and latest_arrival is not None
+            and earliest_arrival > latest_arrival
+        ):
+            raise WorkerError("earliestArrivalHour doit être inférieur ou égal à latestArrivalHour.")
+        min_layover = payload.get("minLayoverMinutes")
+        max_layover = payload.get("maxLayoverMinutes")
+        if min_layover is not None and max_layover is not None and min_layover > max_layover:
+            raise WorkerError("minLayoverMinutes doit être inférieur ou égal à maxLayoverMinutes.")
+
         proxy = None
         if payload.get("useHostProxy", True):
             assigned = await context.proxy.get()
@@ -125,9 +211,29 @@ def build_worker() -> WarmWorker:
                 destination=payload["destination"].upper(),
                 depart_date=depart,
                 return_date=back,
-                adults=payload.get("adults", 1),
+                adults=adults,
+                children=children,
+                infants_in_seat=infants_in_seat,
+                infants_on_lap=infants_on_lap,
                 cabin=payload.get("cabin", "economy"),
                 max_stops=payload.get("maxStops"),
+                airlines=payload.get("airlines"),
+                exclude_airlines=payload.get("excludeAirlines"),
+                earliest_departure_hour=earliest_departure,
+                latest_departure_hour=latest_departure,
+                earliest_arrival_hour=earliest_arrival,
+                latest_arrival_hour=latest_arrival,
+                max_duration_minutes=payload.get("maxDurationMinutes"),
+                connecting_airports=payload.get("connectingAirports"),
+                exclude_connecting_airports=payload.get("excludeConnectingAirports"),
+                min_layover_minutes=min_layover,
+                max_layover_minutes=max_layover,
+                less_emissions_only=bool(payload.get("lessEmissionsOnly", False)),
+                max_price=payload.get("maxPrice"),
+                carry_on_bags=int(payload.get("carryOnBags", 0)),
+                checked_bags=int(payload.get("checkedBags", 0)),
+                hide_separate_and_self_transfer=bool(payload.get("hideSeparateAndSelfTransfer", False)),
+                exclude_basic_economy=bool(payload.get("excludeBasicEconomy", False)),
                 currency=currency,
             )
         except CaptchaRequired as exc:
@@ -178,7 +284,7 @@ def build_worker() -> WarmWorker:
 
     worker.expose(
         "search_flights",
-        "Cherche des vols sur Google Flights et renvoie prix, horaires, escales et capture.",
+        "Cherche des vols sur Google Flights avec tous les filtres (compagnies, escales, horaires, durée, prix, bagages, émissions) et renvoie prix, horaires, escales et capture.",
         SEARCH_INPUT,
         SEARCH_OUTPUT,
         search_flights,

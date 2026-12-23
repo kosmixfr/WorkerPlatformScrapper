@@ -22,11 +22,35 @@ peut être résolue à la main via noVNC.
 { "origin": "CDG", "destination": "JFK", "departDate": "2027-02-10", "returnDate": "2027-02-17", "maxResults": 10 }
 ```
 
-Autres champs : `adults`, `cabin`, `maxStops`, `currency`, `screenshot`, `useHostProxy`.
 `returnDate` absente, vide (`""`) ou nulle : aller simple.
 `origin` et `destination` sont des codes d'aéroport, pas de ville. En
 aller-retour, la liste contient les vols aller et le prix est celui de
 l'aller-retour.
+
+### Passagers et classe
+
+`adults` (1-9), `children`, `infantsInSeat`, `infantsOnLap` (9 passagers max
+au total, un adulte minimum par nourrisson sur les genoux), `cabin`
+(`economy`, `premium_economy`, `business`, `first`).
+
+### Filtres (appliqués aux deux trajets en aller-retour)
+
+| Champ | Rôle |
+| --- | --- |
+| `maxStops` | Escales maximales par trajet : `0`, `1` ou `2`. |
+| `airlines` / `excludeAirlines` | Compagnies à inclure/exclure (codes IATA ou `ONEWORLD`, `SKYTEAM`, `STAR_ALLIANCE`). |
+| `connectingAirports` / `excludeConnectingAirports` | Aéroports d'escale autorisés/exclus (codes IATA). |
+| `earliestDepartureHour` / `latestDepartureHour` | Fenêtre d'heure locale de départ (0-23). |
+| `earliestArrivalHour` / `latestArrivalHour` | Fenêtre d'heure locale d'arrivée (0-23). |
+| `maxDurationMinutes` | Durée totale maximale du trajet. |
+| `minLayoverMinutes` / `maxLayoverMinutes` | Durée d'escale minimale/maximale. |
+| `lessEmissionsOnly` | Uniquement les vols à émissions réduites. |
+| `maxPrice` | Prix maximal affiché, dans la devise `currency`. |
+| `carryOnBags` / `checkedBags` | Bagages cabine/soute à inclure dans les prix. |
+| `hideSeparateAndSelfTransfer` | Masquer billets séparés et correspondances autogérées. |
+| `excludeBasicEconomy` | Exclure les tarifs Basic Economy. |
+
+Divers : `currency`, `maxResults`, `screenshot`, `useHostProxy`.
 
 ## Construction et lancement
 
