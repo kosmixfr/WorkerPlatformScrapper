@@ -11,6 +11,7 @@ from typing import Any
 
 from .flights import CaptchaRequired, FlightBrowser
 from .platform_worker import PlatformContext, WarmWorker, WorkerError
+from .price_calendar import cheapest_dates, fetch_month, render_html, render_text
 
 LOGGER = logging.getLogger("google-flights")
 DISPLAY = 99
@@ -141,6 +142,47 @@ SEARCH_OUTPUT = _object(
     }
 )
 
+# Mêmes passagers et filtres que la recherche, pour un mois entier.
+CALENDAR_INPUT = _object(
+    {
+        "month": _string("Mois à afficher, AAAA-MM.", pattern=r"^\d{4}-(0[1-9]|1[0-2])$"),
+        "tripDays": _integer(
+            "Aller-retour : nombre de jours entre l'aller et le retour. Absent : aller simple.",
+            minimum=0,
+            maximum=90,
+        ),
+        **{
+            name: rule
+            for name, rule in SEARCH_INPUT["properties"].items()
+            if name not in ("departDate", "returnDate", "maxResults")
+        },
+    },
+    required=["origin", "destination", "month"],
+)
+
+CALENDAR_OUTPUT = _object(
+    {
+        "month": _string("Mois affiché."),
+        "currency": _string("Devise des prix."),
+        "days": {
+            "type": "array",
+            "items": _object(
+                {
+                    "date": _string("Date de départ."),
+                    "price": {"type": ["integer", "null"], "description": "Prix le plus bas ; null si aucun vol."},
+                }
+            ),
+            "description": "Jours à venir dont le tarif a été obtenu.",
+        },
+        "cheapestPrice": {"type": ["integer", "null"], "description": "Prix le plus bas du mois."},
+        "cheapestDates": {"type": "array", "items": {"type": "string"}, "description": "Dates à ce prix."},
+        "failedDates": {"type": "array", "items": {"type": "string"}, "description": "Dates non obtenues."},
+        "warning": {"type": ["string", "null"], "description": "Raison d'un calendrier incomplet."},
+        "calendar": _string("Calendrier en texte ; « * » marque le moins cher."),
+        "screenshotUrl": {"type": ["string", "null"], "description": "Image du calendrier, lien valable 1 h."},
+    }
+)
+
 
 def build_worker() -> WarmWorker:
     worker = WarmWorker(
@@ -155,16 +197,16 @@ def build_worker() -> WarmWorker:
         result = await context.request("desktop.open", {"display": DISPLAY})
         return result["url"]
 
-    async def search_flights(payload: dict[str, Any], context: PlatformContext) -> dict[str, Any]:
-        depart = payload["departDate"]
-        raw_back = payload.get("returnDate")
-        back = raw_back.strip() if isinstance(raw_back, str) else None
-        back = back or None
-        if date.fromisoformat(depart) < date.today():
-            raise WorkerError(f"La date de départ {depart} est passée.")
-        if back and date.fromisoformat(back) < date.fromisoformat(depart):
-            raise WorkerError("La date de retour précède la date de départ.")
+    async def captcha_error(exc: CaptchaRequired, context: PlatformContext) -> str:
+        try:
+            link = await desktop_url(context)
+        except Exception:  # noqa: BLE001
+            LOGGER.warning("Lien noVNC indisponible", exc_info=True)
+            link = "(ouvrez le bureau de l'instance depuis le dashboard)"
+        return f"{exc} Résolvez-la ici : {link} puis relancez la recherche."
 
+    def search_params(payload: dict[str, Any]) -> dict[str, Any]:
+        """Vérifie passagers et filtres, et les traduit pour `search_url`."""
         adults = int(payload.get("adults", 1))
         children = int(payload.get("children", 0))
         infants_in_seat = int(payload.get("infantsInSeat", 0))
@@ -195,79 +237,124 @@ def build_worker() -> WarmWorker:
         if min_layover is not None and max_layover is not None and min_layover > max_layover:
             raise WorkerError("minLayoverMinutes doit être inférieur ou égal à maxLayoverMinutes.")
 
-        proxy = None
+        return dict(
+            origin=payload["origin"].upper(),
+            destination=payload["destination"].upper(),
+            adults=adults,
+            children=children,
+            infants_in_seat=infants_in_seat,
+            infants_on_lap=infants_on_lap,
+            cabin=payload.get("cabin", "economy"),
+            max_stops=payload.get("maxStops"),
+            airlines=payload.get("airlines"),
+            exclude_airlines=payload.get("excludeAirlines"),
+            earliest_departure_hour=earliest_departure,
+            latest_departure_hour=latest_departure,
+            earliest_arrival_hour=earliest_arrival,
+            latest_arrival_hour=latest_arrival,
+            max_duration_minutes=payload.get("maxDurationMinutes"),
+            connecting_airports=payload.get("connectingAirports"),
+            exclude_connecting_airports=payload.get("excludeConnectingAirports"),
+            min_layover_minutes=min_layover,
+            max_layover_minutes=max_layover,
+            less_emissions_only=bool(payload.get("lessEmissionsOnly", False)),
+            max_price=payload.get("maxPrice"),
+            carry_on_bags=int(payload.get("carryOnBags", 0)),
+            checked_bags=int(payload.get("checkedBags", 0)),
+            hide_separate_and_self_transfer=bool(payload.get("hideSeparateAndSelfTransfer", False)),
+            exclude_basic_economy=bool(payload.get("excludeBasicEconomy", False)),
+            currency=payload.get("currency", "EUR"),
+        )
+
+    async def host_proxy(payload: dict[str, Any], context: PlatformContext) -> dict[str, str] | None:
         if payload.get("useHostProxy", True):
             assigned = await context.proxy.get()
             if assigned["url"]:
-                proxy = {"server": assigned["url"], "username": assigned["token"] or "", "password": ""}
+                return {"server": assigned["url"], "username": assigned["token"] or "", "password": ""}
+        return None
 
-        currency = payload.get("currency", "EUR")
+    async def store_image(image: bytes, context: PlatformContext) -> str | None:
+        key = f"captures/{uuid.uuid4()}.png"
+        try:
+            await context.kv.set_value(key, image, content_type="image/png")
+            # Les écritures KV de la plateforme sont bufferisées (flush ~20 ms) :
+            # PublicUrl peut ne pas voir la clé immédiatement après Set.
+            for attempt in range(10):
+                try:
+                    return (await context.kv.get_public_url(key, expires_in=3600))["url"]
+                except Exception:
+                    if attempt == 9:
+                        raise
+                    await asyncio.sleep(0.2)
+        except Exception:  # noqa: BLE001
+            LOGGER.warning("Capture non stockée dans le KV public", exc_info=True)
+        return None
+
+    async def search_flights(payload: dict[str, Any], context: PlatformContext) -> dict[str, Any]:
+        depart = payload["departDate"]
+        raw_back = payload.get("returnDate")
+        back = raw_back.strip() if isinstance(raw_back, str) else None
+        back = back or None
+        if date.fromisoformat(depart) < date.today():
+            raise WorkerError(f"La date de départ {depart} est passée.")
+        if back and date.fromisoformat(back) < date.fromisoformat(depart):
+            raise WorkerError("La date de retour précède la date de départ.")
+
+        params = search_params(payload)
+        proxy = await host_proxy(payload, context)
         try:
             url, flights, image = await browser.search(
                 proxy=proxy,
                 max_results=payload.get("maxResults", 10),
                 screenshot=payload.get("screenshot", True),
-                origin=payload["origin"].upper(),
-                destination=payload["destination"].upper(),
                 depart_date=depart,
                 return_date=back,
-                adults=adults,
-                children=children,
-                infants_in_seat=infants_in_seat,
-                infants_on_lap=infants_on_lap,
-                cabin=payload.get("cabin", "economy"),
-                max_stops=payload.get("maxStops"),
-                airlines=payload.get("airlines"),
-                exclude_airlines=payload.get("excludeAirlines"),
-                earliest_departure_hour=earliest_departure,
-                latest_departure_hour=latest_departure,
-                earliest_arrival_hour=earliest_arrival,
-                latest_arrival_hour=latest_arrival,
-                max_duration_minutes=payload.get("maxDurationMinutes"),
-                connecting_airports=payload.get("connectingAirports"),
-                exclude_connecting_airports=payload.get("excludeConnectingAirports"),
-                min_layover_minutes=min_layover,
-                max_layover_minutes=max_layover,
-                less_emissions_only=bool(payload.get("lessEmissionsOnly", False)),
-                max_price=payload.get("maxPrice"),
-                carry_on_bags=int(payload.get("carryOnBags", 0)),
-                checked_bags=int(payload.get("checkedBags", 0)),
-                hide_separate_and_self_transfer=bool(payload.get("hideSeparateAndSelfTransfer", False)),
-                exclude_basic_economy=bool(payload.get("excludeBasicEconomy", False)),
-                currency=currency,
+                **params,
             )
         except CaptchaRequired as exc:
-            try:
-                link = await desktop_url(context)
-            except Exception:  # noqa: BLE001
-                LOGGER.warning("Lien noVNC indisponible", exc_info=True)
-                link = "(ouvrez le bureau de l'instance depuis le dashboard)"
-            raise WorkerError(f"{exc} Résolvez-la ici : {link} puis relancez la recherche.") from exc
+            raise WorkerError(await captcha_error(exc, context)) from exc
 
-        screenshot_url = None
-        if image:
-            key = f"captures/{uuid.uuid4()}.png"
-            try:
-                await context.kv.set_value(key, image, content_type="image/png")
-                # Les écritures KV de la plateforme sont bufferisées (flush ~20 ms) :
-                # PublicUrl peut ne pas voir la clé immédiatement après Set.
-                for attempt in range(10):
-                    try:
-                        screenshot_url = (await context.kv.get_public_url(key, expires_in=3600))["url"]
-                        break
-                    except Exception:
-                        if attempt == 9:
-                            raise
-                        await asyncio.sleep(0.2)
-            except Exception:  # noqa: BLE001
-                LOGGER.warning("Capture non stockée dans le KV public", exc_info=True)
-                screenshot_url = None
         return {
             "url": url,
-            "currency": currency,
+            "currency": params["currency"],
             "count": len(flights),
             "flights": flights,
-            "screenshotUrl": screenshot_url,
+            "screenshotUrl": await store_image(image, context) if image else None,
+        }
+
+    async def price_calendar(payload: dict[str, Any], context: PlatformContext) -> dict[str, Any]:
+        month = payload["month"]
+        today = date.today()
+        if month < today.isoformat()[:7]:
+            raise WorkerError(f"Le mois {month} est passé.")
+        params = search_params(payload)
+        proxy = await host_proxy(payload, context)
+        prices, failed, captcha = await fetch_month(
+            browser, month, trip_days=payload.get("tripDays"), proxy=proxy, **params
+        )
+        warning = None
+        if captcha is not None:
+            warning = await captcha_error(captcha, context)
+        elif failed:
+            warning = f"{len(failed)} date(s) sans tarif (erreur Google ou délai dépassé)."
+        if not prices:
+            raise WorkerError(warning or "Aucun tarif obtenu.")
+
+        currency = params["currency"]
+        image = None
+        if payload.get("screenshot", True):
+            image = await browser.render(render_html(month, prices, currency), proxy=proxy)
+        best = cheapest_dates(prices)
+        return {
+            "month": month,
+            "currency": currency,
+            "days": [{"date": day, "price": price} for day, price in prices.items()],
+            "cheapestPrice": prices[best[0]] if best else None,
+            "cheapestDates": best,
+            "failedDates": failed,
+            "warning": warning,
+            "calendar": render_text(month, prices, currency),
+            "screenshotUrl": await store_image(image, context) if image else None,
         }
 
     async def open_desktop(_payload: dict[str, Any], context: PlatformContext) -> dict[str, Any]:
@@ -288,6 +375,13 @@ def build_worker() -> WarmWorker:
         SEARCH_INPUT,
         SEARCH_OUTPUT,
         search_flights,
+    )
+    worker.expose(
+        "price_calendar",
+        "Calendrier des tarifs d'un mois : le prix le plus bas de chaque jour de départ, en données, en texte et en image.",
+        CALENDAR_INPUT,
+        CALENDAR_OUTPUT,
+        price_calendar,
     )
     worker.expose(
         "open_desktop",

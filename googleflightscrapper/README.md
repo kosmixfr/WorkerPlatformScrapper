@@ -15,6 +15,7 @@ peut être résolue à la main via noVNC.
 | Fonction | Rôle |
 | --- | --- |
 | `search_flights` | Vols avec prix, compagnie, horaires, escales, durée et capture d'écran. |
+| `price_calendar` | Prix le plus bas de chaque jour d'un mois, en données, en texte et en image. |
 | `open_desktop` | Lien noVNC (1 h) pour voir le navigateur en direct. |
 | `test_search` | Test planifiable : CDG → JFK dans 45 jours. |
 
@@ -26,6 +27,31 @@ peut être résolue à la main via noVNC.
 `origin` et `destination` sont des codes d'aéroport, pas de ville. En
 aller-retour, la liste contient les vols aller et le prix est celui de
 l'aller-retour.
+
+### Calendrier des tarifs
+
+```json
+{ "origin": "CDG", "destination": "JFK", "month": "2027-01" }
+```
+
+`tripDays` (0-90) passe en aller-retour : retour ce nombre de jours après chaque
+départ. Passagers, classe, filtres, `currency`, `screenshot` et `useHostProxy`
+s'utilisent comme pour `search_flights`.
+
+La réponse contient `days` (`date`, `price`), `cheapestPrice`, `cheapestDates`,
+une grille texte `calendar` et l'image `screenshotUrl`. Dans la grille, `*` marque
+le moins cher, `–` un jour sans vol et `?` un tarif non obtenu (ces dates sont
+aussi listées dans `failedDates`, avec `warning`).
+
+Google refuse au navigateur automatisé les appels de son propre calendrier : la
+fonction lance donc **une recherche par jour** (3 à la fois, un nouvel essai en
+cas d'erreur, plus aucune après 140 s). Un mois coûte jusqu'à 62 pages, ce qui
+augmente le risque de CAPTCHA et d'erreurs « Oops » : lors d'un essai sans proxy
+ni CapSolver après de nombreuses recherches, 10 jours sur 31 seulement ont été
+obtenus.
+
+Essai sans la plateforme : `python -m worker.smoke CDG JFK 2027-01` (grille
+affichée, image dans `/tmp/google-flights.png`).
 
 ### Passagers et classe
 

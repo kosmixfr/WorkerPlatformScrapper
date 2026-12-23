@@ -14,8 +14,9 @@ import asyncio
 import logging
 import os
 import re
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator
 from urllib.parse import urlsplit
 
 from patchright.async_api import BrowserContext, Page, Playwright, async_playwright
@@ -79,6 +80,12 @@ def parse_flight(label: str, search_date: str) -> dict[str, Any] | None:
         "durationMinutes": hours * 60 + minutes,
         "description": text.removesuffix("Select flight").strip(),
     }
+
+
+def parse_cheapest_tab(text: str) -> int | None:
+    """Onglet « Cheapest from €303 » : le minimum, même si le vol est masqué dans la liste."""
+    match = re.search(r"from\D*?(\d[\d,]*)", " ".join(text.split()))
+    return int(match[1].replace(",", "")) if match else None
 
 
 def parse_results(html: str, search_date: str) -> list[dict[str, Any]]:
@@ -202,15 +209,9 @@ class FlightBrowser:
             await self._playwright.stop()
             self._playwright = None
 
-    async def search(
-        self,
-        *,
-        proxy: dict[str, str] | None = None,
-        max_results: int = 10,
-        screenshot: bool = True,
-        **params: Any,
-    ) -> tuple[str, list[dict[str, Any]], bytes | None]:
-        url = search_url(**params)
+    @asynccontextmanager
+    async def _results_page(self, url: str, proxy: dict[str, str] | None) -> AsyncIterator[Page]:
+        """Ouvre une recherche et rend la page une fois les résultats affichés."""
         context = await self._get_context(proxy)
         page = await context.new_page()
         keep_open = False
@@ -223,12 +224,7 @@ class FlightBrowser:
             await self._pass_captcha(page)
 
             await self._wait_for_results(page)
-            # Les lignes arrivent par vagues : laisser la liste se compléter.
-            await page.wait_for_timeout(1_500)
-
-            flights = parse_results(await page.content(), params["depart_date"])
-            image = await page.screenshot(type="png") if screenshot else None
-            return url, flights[:max_results], image
+            yield page
         except CaptchaRequired:
             # On garde la page : la personne la résout dans le navigateur en direct.
             if self._captcha_page is not None and not self._captcha_page.is_closed():
@@ -240,6 +236,42 @@ class FlightBrowser:
         finally:
             if not keep_open and not page.is_closed():
                 await page.close()
+
+    async def search(
+        self,
+        *,
+        proxy: dict[str, str] | None = None,
+        max_results: int = 10,
+        screenshot: bool = True,
+        **params: Any,
+    ) -> tuple[str, list[dict[str, Any]], bytes | None]:
+        url = search_url(**params)
+        async with self._results_page(url, proxy) as page:
+            flights = parse_results(await page.content(), params["depart_date"])
+            image = await page.screenshot(type="png") if screenshot else None
+        return url, flights[:max_results], image
+
+    async def cheapest_price(self, *, proxy: dict[str, str] | None = None, **params: Any) -> int | None:
+        """Prix le plus bas d'une date ; None si Google ne propose aucun vol."""
+        async with self._results_page(search_url(**params), proxy) as page:
+            flights = parse_results(await page.content(), params["depart_date"])
+            prices = [flight["price"] for flight in flights if flight["price"] is not None]
+            tab = page.get_by_role("tab", name=re.compile("Cheapest"))
+            if await tab.count():
+                cheapest = parse_cheapest_tab(await tab.first.inner_text())
+                if cheapest is not None:
+                    prices.append(cheapest)
+        return min(prices, default=None)
+
+    async def render(self, html: str, *, proxy: dict[str, str] | None = None) -> bytes:
+        """Capture PNG de l'élément `#calendar` d'un document HTML local."""
+        context = await self._get_context(proxy)
+        page = await context.new_page()
+        try:
+            await page.set_content(html)
+            return await page.locator("#calendar").screenshot(type="png")
+        finally:
+            await page.close()
 
     async def _pass_captcha(self, page: Page) -> None:
         """Laisse CapSolver résoudre le CAPTCHA, ou exige une résolution manuelle."""
@@ -274,6 +306,8 @@ class FlightBrowser:
                 raise RuntimeError(
                     "Google Flights n'a affiché aucun résultat. Vérifiez les codes aéroport et les dates."
                 ) from None
+            # Les lignes arrivent par vagues, et l'erreur de Google parfois après coup.
+            await page.wait_for_timeout(1_500)
             if await failure.count() == 0:
                 return
             if attempt == 0:
