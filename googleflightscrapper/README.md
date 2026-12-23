@@ -1,0 +1,91 @@
+# Worker Google Flights pour PlatformScrapper
+
+Worker **Python** qui ouvre Google Flights dans un Chromium piloté par
+[Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-python) (version
+furtive de Playwright), affiché sur un écran virtuel (Xvfb), et analyse les
+résultats avec Scrapling.
+
+L'extension officielle **CapSolver** est chargée dans le navigateur pour résoudre
+automatiquement les CAPTCHA lorsque la clé `CAPSOLVER_API_KEY` est fournie dans
+l'environnement. Sans clé, ou si la résolution échoue, la page reste ouverte et
+peut être résolue à la main via noVNC.
+
+## Fonctions
+
+| Fonction | Rôle |
+| --- | --- |
+| `search_flights` | Vols avec prix, compagnie, horaires, escales, durée et capture d'écran. |
+| `open_desktop` | Lien noVNC (1 h) pour voir le navigateur en direct. |
+| `test_search` | Test planifiable : CDG → JFK dans 45 jours. |
+
+```json
+{ "origin": "CDG", "destination": "JFK", "departDate": "2027-02-10", "returnDate": "2027-02-17", "maxResults": 10 }
+```
+
+Autres champs : `adults`, `cabin`, `maxStops`, `currency`, `screenshot`, `useHostProxy`.
+`origin` et `destination` sont des codes d'aéroport, pas de ville. En
+aller-retour, la liste contient les vols aller et le prix est celui de
+l'aller-retour.
+
+## Construction et lancement
+
+```bash
+docker build -t google-flights-worker:latest googleflightscrapper
+```
+
+L'image contient Patchright + Chromium et l'extension CapSolver v1.17.2
+(téléchargée depuis GitHub et vérifiée par empreinte SHA-256). Elle ne contient
+**aucune clé API**.
+
+Sur la plateforme : créer une instance avec cette image, régler `timeoutMs` sur
+`180000` (la résolution d'un CAPTCHA peut prendre plusieurs dizaines de
+secondes), ajouter les variables d'environnement dans l'onglet Configuration,
+puis démarrer l'instance.
+
+| Variable | Défaut | Rôle |
+| --- | --- | --- |
+| `CAPSOLVER_API_KEY` | — | Clé API CapSolver. Absente : extension désactivée, CAPTCHA manuel via noVNC. |
+| `CAPSOLVER_TIMEOUT_SECONDS` | `120` | Délai maximal laissé à CapSolver pour résoudre un CAPTCHA. |
+| `CAPSOLVER_EXTENSION_PATH` | `/opt/capsolver-extension` | Dossier de l'extension Chrome décompressée. |
+| `GOOGLE_FLIGHTS_PROFILE_DIR` | `/tmp/google-flights-profile` | Profil Chromium persistant (cookies, stockage de l'extension). |
+
+La clé API n'est jamais écrite dans l'image, le code ou les logs : elle est lue
+dans `os.environ` au démarrage du navigateur, puis injectée dans
+`chrome.storage.local` de l'extension. Avec le build de la plateforme
+(`POST /v1/builds`), passer `"context": "googleflightscrapper"`.
+
+Essai d'une recherche sans la plateforme (Docker) :
+
+```bash
+docker run --rm --shm-size=256m -e CAPSOLVER_API_KEY="$CAPSOLVER_API_KEY" \
+  google-flights-worker:latest sh start.sh python -m worker.smoke CDG JFK 2027-02-10
+```
+
+En local (hors Docker), installer les dépendances et Chromium Patchright, puis
+indiquer un dossier d'extension CapSolver décompressé :
+
+```bash
+pip install -r requirements.txt
+patchright install chromium
+export CAPSOLVER_EXTENSION_PATH=/chemin/vers/capsolver-extension
+export CAPSOLVER_API_KEY=...
+python -m worker.smoke CDG JFK 2027-02-10
+```
+
+## Limites
+
+- **Patchright** réduit les signaux d'automatisation détectables, sans garantir
+  l'absence de CAPTCHA ni de blocage.
+- **CapSolver** nécessite une clé valide et du crédit sur le compte CapSolver.
+  L'extension résout les CAPTCHA reCAPTCHA/Turnstile pris en charge ; en cas
+  d'échec ou de délai dépassé, `search_flights` renvoie un lien noVNC et la page
+  reste ouverte pour une résolution manuelle. Le stockage et les appels à l'API
+  CapSolver passent par le proxy de l'instance lorsqu'il est configuré.
+- **Fiabilité** : Google répond parfois « Oops, something went wrong » à ce
+  navigateur. Le worker recharge une fois puis renvoie l'erreur.
+- **Sans interface** (`headless`), Google Flights sert une page vide : d'où Xvfb.
+- Peu de recherches rapprochées : une trentaine d'essais en une demi-heure a
+  suffi pour déclencher un CAPTCHA.
+- Les conditions d'utilisation de Google encadrent l'accès automatisé.
+- L'analyse dépend des libellés anglais de la page ; un changement de Google peut
+  la casser.
