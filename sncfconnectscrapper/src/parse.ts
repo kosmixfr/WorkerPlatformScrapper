@@ -41,6 +41,8 @@ export type Train = {
 
 export type DayPrice = { date: string; price: number | null };
 
+export type SiteLink = { label: string; url: string };
+
 /** « 1 065,60 € » → 1065.6 ; null si le libellé ne contient pas de prix. */
 export function parsePrice(label: unknown): number | null {
   if (typeof label !== "string") return null;
@@ -123,6 +125,16 @@ export function parseMessages(longDistance: any): string[] {
     ...(longDistance?.informationBanners ?? []).map((item: any) => item.title),
   ];
   return [...new Set(messages.filter((message): message is string => Boolean(message)))];
+}
+
+/** Liens proposés par les bandeaux du site (accompagnement d'enfants, travaux…). */
+export function parseLinks(longDistance: any): SiteLink[] {
+  const banners: any[] = longDistance?.informationBanners ?? [];
+  return banners.flatMap((banner) =>
+    (banner.actions ?? []).flatMap((action: any) =>
+      /^https:\/\//.test(action.url ?? "") ? [{ label: banner.title || action.text, url: action.url }] : [],
+    ),
+  );
 }
 
 /**

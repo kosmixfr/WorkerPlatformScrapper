@@ -43,13 +43,14 @@ une grille texte `calendar` et `videoUrl`. Dans la grille, `*` marque
 le moins cher, `–` un jour sans vol et `?` un tarif non obtenu (ces dates sont
 aussi listées dans `failedDates`, avec `warning`).
 
-Google refuse au navigateur automatisé les appels de son propre calendrier : la
-fonction lance donc **une recherche par jour** (6 à la fois, un nouvel essai en
-cas d'erreur, plus aucune après 140 s). Chaque page est fermée dès que l'onglet
-« Cheapest » affiche son prix. Un mois coûte jusqu'à 62 pages, ce qui
-augmente le risque de CAPTCHA et d'erreurs « Oops » : lors d'un essai sans proxy
-ni CapSolver après de nombreuses recherches, 10 jours sur 31 seulement ont été
-obtenus.
+La fonction lit d'abord les prix dans le sélecteur de dates de Google, en une
+page. Google les refuse le plus souvent à ce navigateur (et ils peuvent différer
+de l'onglet « Cheapest » : 394 € contre 329 € lors d'un essai). Les dates sans
+prix sont alors cherchées **une par jour** (6 à la fois, un nouvel essai en cas
+d'erreur, plus aucune après 140 s). Chaque page est fermée dès que l'onglet
+« Cheapest » affiche son prix. Un mois coûte jusqu'à 63 pages, ce qui augmente le
+risque de CAPTCHA et d'erreurs « Oops » : lors d'un essai sans proxy ni CapSolver
+après de nombreuses recherches, 10 jours sur 31 seulement ont été obtenus.
 
 Essai sans la plateforme : `python -m worker.smoke CDG JFK 2027-01` (grille
 affichée).
@@ -84,9 +85,9 @@ Divers : `currency`, `maxResults`, `video`, `useHostProxy`.
 Avec `"video": true` (désactivé par défaut), la page de recherche est filmée par
 le navigateur, l'enregistrement WebM est stocké dans le KV store
 (`videos/<uuid>.webm`) et `videoUrl` donne son lien public, valable 1 h.
-`price_calendar` charge une page par jour : il ne filme que la recherche de la
-date la moins chère, relancée après le calendrier (rien si le temps manque ou si
-un CAPTCHA est apparu).
+`price_calendar` filme le sélecteur de dates s'il donne les prix. Sinon il filme
+l'une des recherches par jour : la première réussie parmi celles qu'il filme à
+tour de rôle (en général le premier jour, pas forcément le moins cher).
 
 ## Construction et lancement
 

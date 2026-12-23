@@ -3,6 +3,7 @@
 import { WarmContainer, z, type PlatformContext } from "@warm-scraper/container-sdk";
 
 import { addDays, isDate, parisToday } from "./dates";
+import { searchLink } from "./links";
 import { CaptchaRequired, SncfSession, type Proxy } from "./session";
 import {
   CARDS,
@@ -11,6 +12,7 @@ import {
   resolvePlace,
   searchJourneys,
   searchPlaces,
+  startTime,
   type Passenger,
   type Route,
 } from "./sncf";
@@ -53,6 +55,9 @@ const route = {
   useHostProxy,
 };
 
+const link = (what: string) =>
+  z.string().nullable().describe(`${what} Page sncf-connect.com à donner à l'utilisateur (ouverte pour 1 adulte sans carte).`);
+
 const offer = z.object({
   travelClass: z.number().int().describe("1 ou 2."),
   fare: z.string().describe("Nom du tarif."),
@@ -90,11 +95,13 @@ const train = z.object({
   secondClassPrice: z.number().nullable().describe("Meilleur prix en 2de classe."),
   firstClassPrice: z.number().nullable().describe("Meilleur prix en 1re classe."),
   offers: z.array(offer).describe("Tarifs proposés."),
+  url: link("Lien vers les résultats à l'heure de ce train, pour le réserver."),
 });
 
 const dayPrice = z.object({
   date: z.string().describe("Jour."),
   price: z.number().nullable().describe("Prix le plus bas ; null si aucun."),
+  url: link("Lien vers les trains de ce jour."),
 });
 
 async function hostProxy(enabled: boolean, platform: PlatformContext): Promise<Proxy | undefined> {
@@ -161,6 +168,10 @@ const searchOutput = z.object({
   inbound: z.array(train).describe("Trajets retour (vide pour un aller simple)."),
   nearbyDays: z.array(dayPrice).describe("Prix le plus bas à l'aller, les jours voisins."),
   messages: z.array(z.string()).describe("Messages du site (carte non applicable, etc.)."),
+  url: link("Lien vers cette recherche, aller et retour compris."),
+  links: z
+    .array(z.object({ label: z.string().describe("Sujet."), url: z.string().describe("Adresse.") }))
+    .describe("Liens d'information proposés par le site pour ce trajet."),
 });
 
 async function searchTrains(
@@ -193,6 +204,13 @@ async function searchTrains(
       inbound: inbound?.trains ?? [],
       nearbyDays: outbound.bestPrices,
       messages: [...new Set([...outbound.messages, ...(inbound?.messages ?? [])])],
+      url: searchLink(
+        trip.origin,
+        trip.destination,
+        startTime(input.date, input.time),
+        back ? startTime(back, input.returnTime) : undefined,
+      ),
+      links: [...new Map([...outbound.links, ...(inbound?.links ?? [])].map((item) => [item.url, item])).values()],
     };
   });
 }
@@ -221,6 +239,7 @@ worker.expose({
     cheapestPrice: z.number().nullable().describe("Prix le plus bas du mois."),
     cheapestDates: z.array(z.string()).describe("Dates à ce prix."),
     failedDates: z.array(z.string()).describe("Dates dont le prix n'a pas été obtenu."),
+    cheapestUrl: link("Lien vers les trains du premier jour le moins cher."),
   }),
   async handler(input, platform) {
     if (input.month < parisToday().slice(0, 7)) throw new Error(`Le mois ${input.month} est passé.`);
@@ -237,6 +256,7 @@ worker.expose({
         cheapestPrice,
         cheapestDates: days.filter((day) => day.price !== null && day.price === cheapestPrice).map((day) => day.date),
         failedDates,
+        cheapestUrl: days.find((day) => day.price !== null && day.price === cheapestPrice)?.url ?? null,
       };
     });
   },

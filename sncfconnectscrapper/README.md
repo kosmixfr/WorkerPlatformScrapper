@@ -30,6 +30,19 @@ l'API interne du site depuis cette page.
   avec `requiresCard: true` suppose une carte que vous n'avez pas indiquée ;
   elle n'entre pas dans `price`.
 
+### Liens
+
+| Champ | Ouvre sur sncf-connect.com |
+| --- | --- |
+| `url` (réponse de `search_trains`) | La recherche, aller et retour compris. |
+| `outbound[].url`, `inbound[].url` | Les résultats à l'heure du train. |
+| `nearbyDays[].url`, `days[].url`, `cheapestUrl` | Les trains du jour. |
+| `links` | Les pages d'information que le site propose pour ce trajet. |
+
+Ces liens ne transportent ni les voyageurs, ni les cartes, ni `directOnly` : la
+page s'ouvre pour **un adulte sans carte**, le prix affiché peut donc différer.
+SNCF Connect ne propose pas de lien vers un billet ou un train précis.
+
 `price_calendar` prend les mêmes voyageurs et `month` (`AAAA-MM`) à la place des
 dates ; un mois coûte environ 5 requêtes.
 

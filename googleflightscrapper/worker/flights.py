@@ -11,11 +11,13 @@ servent ensuite aux recherches suivantes.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import re
 import tempfile
 from contextlib import asynccontextmanager
+from datetime import date
 from pathlib import Path
 from typing import Any, AsyncIterator
 from urllib.parse import urlsplit
@@ -92,6 +94,20 @@ def parse_cheapest_tab(text: str) -> int | None:
     """Onglet « Cheapest from €303 » : le minimum, même si le vol est masqué dans la liste."""
     match = re.search(r"from\D*?(\d[\d,]*)", " ".join(text.split()))
     return int(match[1].replace(",", "")) if match else None
+
+
+def parse_calendar(body: str) -> dict[tuple[str, str | None], int | None] | None:
+    """Réponse de `GetCalendarPicker` : {(aller, retour): prix} ; None si Google refuse."""
+    entries: dict[tuple[str, str | None], int | None] = {}
+    for line in body.splitlines():
+        if not line.startswith('[["wrb.fr"'):
+            continue
+        payload = json.loads(line)[0][2]
+        if payload is None:  # ErrorResponse à la place des données
+            return None
+        for depart, back, offer, *_ in json.loads(payload)[1]:
+            entries[(depart, back)] = offer[0][1] if offer and offer[0] else None
+    return entries or None
 
 
 def parse_results(html: str, search_date: str) -> list[dict[str, Any]]:
@@ -290,9 +306,14 @@ class FlightBrowser:
             recording = path.read_bytes() if path is not None and path.is_file() else None
         return url, flights[:max_results], recording
 
-    async def cheapest_price(self, *, proxy: dict[str, str] | None = None, **params: Any) -> int | None:
-        """Prix le plus bas d'une date ; None si Google ne propose aucun vol."""
-        async with self._results_page(search_url(**params), proxy, price_only=True) as page:
+    async def cheapest_price(
+        self, *, proxy: dict[str, str] | None = None, video: Path | None = None, **params: Any
+    ) -> int | None:
+        """Prix le plus bas d'une date ; None si Google ne propose aucun vol.
+
+        Avec `video`, la recherche est filmée dans ce fichier (WebM).
+        """
+        async with self._results_page(search_url(**params), proxy, price_only=True, video=video) as page:
             flights = parse_results(await page.content(), params["depart_date"])
             prices = [flight["price"] for flight in flights if flight["price"] is not None]
             tab = page.get_by_role("tab", name=re.compile("Cheapest"))
@@ -301,6 +322,47 @@ class FlightBrowser:
                 if cheapest is not None:
                     prices.append(cheapest)
         return min(prices, default=None)
+
+    async def calendar_prices(
+        self, *, proxy: dict[str, str] | None = None, video: bool = False, **params: Any
+    ) -> tuple[dict[str, int | None], bytes | None]:
+        """Prix par date de départ lus dans le sélecteur de dates, en une seule page.
+
+        Google y donne deux mois à partir de `depart_date` ; avec `return_date`, la
+        durée du séjour est la même pour chaque départ. Dictionnaire vide si Google
+        refuse (un seul essai : recharger n'y change rien). Avec `video`,
+        l'enregistrement WebM de la page.
+        """
+        depart, back = params["depart_date"], params.get("return_date")
+        stay = date.fromisoformat(back) - date.fromisoformat(depart) if back else None
+        prices: dict[str, int | None] = {}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "calendar.webm" if video else None
+            async with self._results_page(search_url(**params), proxy, video=path) as page:
+                entries = await self._open_date_picker(page)
+                if entries is None:
+                    LOGGER.warning("Prix du sélecteur de dates refusés par Google.")
+                else:
+                    prices = {
+                        start: price
+                        for (start, end), price in entries.items()
+                        if (date.fromisoformat(end) - date.fromisoformat(start) if end else None) == stay
+                    }
+                    if path is not None:
+                        # Le temps que les prix reçus s'affichent à l'image.
+                        await page.wait_for_timeout(1_500)
+            recording = path.read_bytes() if prices and path is not None and path.is_file() else None
+        return prices, recording
+
+    @staticmethod
+    async def _open_date_picker(page: Page) -> dict[tuple[str, str | None], int | None] | None:
+        """Ouvre le sélecteur de dates et lit les prix que la page reçoit."""
+        try:
+            async with page.expect_response(re.compile("GetCalendarPicker"), timeout=10_000) as info:
+                await page.get_by_role("textbox", name="Departure").first.click()
+            return parse_calendar(await (await info.value).text())
+        except PlaywrightTimeout:
+            return None
 
     async def _pass_captcha(self, page: Page) -> None:
         """Laisse CapSolver résoudre le CAPTCHA, ou exige une résolution manuelle."""

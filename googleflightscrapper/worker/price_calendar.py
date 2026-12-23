@@ -1,7 +1,8 @@
 """Calendrier des tarifs : le prix le plus bas de chaque jour d'un mois.
 
-Google refuse au navigateur automatisé les appels de son calendrier de dates ;
-le mois est donc reconstitué avec une recherche par jour.
+Les prix sont lus dans le sélecteur de dates de Google, en une page. Google les
+refuse parfois au navigateur automatisé : le mois (ou les dates manquantes) est
+alors reconstitué avec une recherche par jour.
 """
 
 from __future__ import annotations
@@ -10,8 +11,10 @@ import asyncio
 import calendar
 import logging
 import os
+import tempfile
 import time
 from datetime import date, timedelta
+from pathlib import Path
 from typing import Any
 
 from patchright.async_api import Error as PlaywrightError
@@ -45,36 +48,69 @@ async def fetch_month(
     *,
     trip_days: int | None = None,
     proxy: dict[str, str] | None = None,
+    video: bool = False,
     **params: Any,
-) -> tuple[dict[str, int | None], list[str], CaptchaRequired | None]:
-    """Prix par date à venir, dates non obtenues, et CAPTCHA rencontré le cas échéant."""
+) -> tuple[dict[str, int | None], list[str], CaptchaRequired | None, bytes | None]:
+    """Prix par date à venir, dates non obtenues, CAPTCHA rencontré le cas échéant et,
+    avec `video`, l'enregistrement WebM du sélecteur de dates (ou, à défaut, de
+    l'une des recherches)."""
     prices: dict[str, int | None] = {}
     failed: list[str] = []
     captcha: CaptchaRequired | None = None
+    recording: bytes | None = None
+    filming = False
     limit = asyncio.Semaphore(CONCURRENCY)
     deadline = time.monotonic() + DEADLINE_SECONDS
 
-    async def fetch(day: date) -> None:
-        nonlocal captcha
+    async def fetch(day: date, directory: str) -> None:
+        nonlocal captcha, recording, filming
         async with limit:
             back = (day + timedelta(days=trip_days)).isoformat() if trip_days is not None else None
             # Google répond parfois « Oops » : un second essai suffit en général.
             for _attempt in range(2):
                 if captcha is not None or time.monotonic() > deadline:
                     break
+                # Une seule page filmée à la fois, jusqu'à la première recherche réussie.
+                path = None
+                if video and recording is None and not filming:
+                    filming = True
+                    path = Path(directory) / f"{day.isoformat()}.webm"
                 try:
                     prices[day.isoformat()] = await browser.cheapest_price(
-                        proxy=proxy, depart_date=day.isoformat(), return_date=back, **params
+                        proxy=proxy, video=path, depart_date=day.isoformat(), return_date=back, **params
                     )
+                    if path is not None and path.is_file():
+                        recording = path.read_bytes()
                     return
                 except CaptchaRequired as exc:
                     captcha = exc
                 except (RuntimeError, PlaywrightError) as exc:
                     LOGGER.warning("Tarif du %s indisponible : %s", day, exc)
+                finally:
+                    if path is not None:
+                        filming = False
             failed.append(day.isoformat())
 
-    await asyncio.gather(*(fetch(day) for day in month_dates(month) if day >= date.today()))
-    return dict(sorted(prices.items())), sorted(failed), captcha
+    days = [day for day in month_dates(month) if day >= date.today()]
+    if days:
+        first = days[0]
+        back = (first + timedelta(days=trip_days)).isoformat() if trip_days is not None else None
+        try:
+            found, recording = await browser.calendar_prices(
+                proxy=proxy, video=video, depart_date=first.isoformat(), return_date=back, **params
+            )
+            prices = {day.isoformat(): found[day.isoformat()] for day in days if day.isoformat() in found}
+        except CaptchaRequired as exc:
+            captcha = exc
+        except (RuntimeError, PlaywrightError) as exc:
+            LOGGER.warning("Sélecteur de dates indisponible : %s", exc)
+
+    missing = [day for day in days if day.isoformat() not in prices]
+    if missing:
+        LOGGER.info("%d date(s) à chercher une par une.", len(missing))
+    with tempfile.TemporaryDirectory() as directory:
+        await asyncio.gather(*(fetch(day, directory) for day in missing))
+    return dict(sorted(prices.items())), sorted(failed), captcha, recording
 
 
 def cheapest_dates(prices: dict[str, int | None]) -> list[str]:

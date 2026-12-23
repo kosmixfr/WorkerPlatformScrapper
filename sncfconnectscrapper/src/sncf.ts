@@ -1,7 +1,8 @@
 /** Recherche de gares, de trains et de prix sur SNCF Connect. */
 
 import { addDays, fromParis, parisDateTime, parisToday } from "./dates";
-import { parseBestPrices, parseMessages, parseTrain, type DayPrice, type Train } from "./parse";
+import { searchLink } from "./links";
+import { parseBestPrices, parseLinks, parseMessages, parseTrain, type DayPrice, type SiteLink, type Train } from "./parse";
 import type { Proxy, SncfSession } from "./session";
 
 export const PASSENGER_TYPES = {
@@ -86,6 +87,17 @@ function startInstant(date: string, time: string): Date {
   return new Date(Math.max(fromParis(`${date}T${time}`).getTime(), Date.now()));
 }
 
+/** Heure de Paris réellement cherchée : celle demandée, ou maintenant si elle est passée. */
+export const startTime = (date: string, time: string) => parisDateTime(startInstant(date, time));
+
+export type LinkedTrain = Train & { url: string | null };
+export type LinkedDay = DayPrice & { url: string | null };
+
+const linkDay = (route: Route) => (day: DayPrice): LinkedDay => ({
+  ...day,
+  url: searchLink(route.origin, route.destination, startTime(day.date, "00:00")),
+});
+
 const MAX_PAGES = 8;
 
 /** Trains du jour à partir de `time`, en suivant « les trajets suivants » du site. */
@@ -95,8 +107,9 @@ export async function searchJourneys(
   date: string,
   time: string,
   maxResults: number,
-): Promise<{ trains: Train[]; messages: string[]; bestPrices: DayPrice[] }> {
-  const trains = new Map<string, Train>();
+): Promise<{ trains: LinkedTrain[]; messages: string[]; links: SiteLink[]; bestPrices: LinkedDay[] }> {
+  const trains = new Map<string, LinkedTrain>();
+  const links = new Map<string, SiteLink>();
   const messages = new Set<string>();
   let bestPrices: DayPrice[] = [];
   let departure = startInstant(date, time);
@@ -105,6 +118,7 @@ export async function searchJourneys(
     const result = await query(session, route, departure);
     if (page === 0) bestPrices = parseBestPrices(result, parisDateTime(departure).slice(0, 10));
     for (const message of parseMessages(result)) messages.add(message);
+    for (const link of parseLinks(result)) links.set(link.url, link);
     const proposals: any[] = result.proposals?.proposals ?? [];
     if (!proposals.length && page === 0 && result.status !== "RESULTS") {
       messages.add(`Aucun résultat (statut ${result.status}).`);
@@ -112,7 +126,8 @@ export async function searchJourneys(
     const before = trains.size;
     const parsed = proposals.map(parseTrain);
     for (const train of parsed) {
-      if (train.departure.startsWith(date)) trains.set(train.id, train);
+      if (!train.departure.startsWith(date)) continue;
+      trains.set(train.id, { ...train, url: searchLink(route.origin, route.destination, train.departure) });
     }
     // `changeDay: false` : il reste des trains le même jour.
     const next = result.proposals?.pagination?.next;
@@ -123,7 +138,12 @@ export async function searchJourneys(
       trains.size > before && following > departure ? following : new Date(departure.getTime() + 30 * 60_000);
     if (parisDateTime(departure).slice(0, 10) !== date) break;
   }
-  return { trains: [...trains.values()].slice(0, maxResults), messages: [...messages], bestPrices };
+  return {
+    trains: [...trains.values()].slice(0, maxResults),
+    messages: [...messages],
+    links: [...links.values()],
+    bestPrices: bestPrices.map(linkDay(route)),
+  };
 }
 
 /** Prix le plus bas de chaque jour d'un mois : une recherche couvre 7 jours. */
@@ -131,7 +151,7 @@ export async function monthPrices(
   session: SncfSession,
   route: Route,
   month: string,
-): Promise<{ days: DayPrice[]; failedDates: string[] }> {
+): Promise<{ days: LinkedDay[]; failedDates: string[] }> {
   const today = parisToday();
   const wanted: string[] = [];
   for (let date = `${month}-01`; date.startsWith(month); date = addDays(date, 1)) {
@@ -152,5 +172,6 @@ export async function monthPrices(
     }
     if (!prices.has(first)) failedDates.push(first);
   }
-  return { days: [...prices].sort().map(([date, price]) => ({ date, price })), failedDates };
+  const days = [...prices].sort().map(([date, price]) => linkDay(route)({ date, price }));
+  return { days, failedDates };
 }

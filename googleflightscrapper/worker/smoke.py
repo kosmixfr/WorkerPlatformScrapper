@@ -23,7 +23,7 @@ async def main() -> int:
     browser = FlightBrowser()
     if len(depart) == 7:
         try:
-            prices, failed, captcha = await fetch_month(browser, depart, origin=origin, destination=destination)
+            prices, failed, captcha, _ = await fetch_month(browser, depart, origin=origin, destination=destination)
         finally:
             await browser.close()
         print(render_text(depart, prices, "EUR"))

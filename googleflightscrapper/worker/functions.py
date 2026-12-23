@@ -5,12 +5,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import time
 import uuid
 from datetime import date, timedelta
 from typing import Any
-
-from patchright.async_api import Error as PlaywrightError
 
 from .flights import CaptchaRequired, FlightBrowser
 from .platform_worker import PlatformContext, WarmWorker, WorkerError
@@ -18,8 +15,6 @@ from .price_calendar import cheapest_dates, fetch_month, render_text
 
 LOGGER = logging.getLogger("google-flights")
 DISPLAY = 99
-# La plateforme coupe un appel à 180 s : la vidéo du calendrier doit finir avant.
-CALENDAR_VIDEO_DEADLINE = 170.0
 
 
 def _string(description: str, **rules: Any) -> dict[str, Any]:
@@ -161,7 +156,7 @@ CALENDAR_INPUT = _object(
             for name, rule in SEARCH_INPUT["properties"].items()
             if name not in ("departDate", "returnDate", "maxResults")
         },
-        "video": _boolean("Joindre une vidéo (WebM) de la recherche de la date la moins chère."),
+        "video": _boolean("Joindre une vidéo (WebM) de l'une des recherches du calendrier."),
     },
     required=["origin", "destination", "month"],
 )
@@ -187,7 +182,7 @@ CALENDAR_OUTPUT = _object(
         "calendar": _string("Calendrier en texte ; « * » marque le moins cher."),
         "videoUrl": {
             "type": ["string", "null"],
-            "description": "Vidéo de la recherche de la date la moins chère, lien public valable 1 h.",
+            "description": "Vidéo de l'une des recherches du calendrier, lien public valable 1 h.",
         },
     }
 )
@@ -336,11 +331,15 @@ def build_worker() -> WarmWorker:
         today = date.today()
         if month < today.isoformat()[:7]:
             raise WorkerError(f"Le mois {month} est passé.")
-        started = time.monotonic()
         params = search_params(payload)
         proxy = await host_proxy(payload, context)
-        prices, failed, captcha = await fetch_month(
-            browser, month, trip_days=payload.get("tripDays"), proxy=proxy, **params
+        prices, failed, captcha, video = await fetch_month(
+            browser,
+            month,
+            trip_days=payload.get("tripDays"),
+            proxy=proxy,
+            video=payload.get("video", False),
+            **params,
         )
         warning = None
         if captcha is not None:
@@ -352,21 +351,6 @@ def build_worker() -> WarmWorker:
 
         currency = params["currency"]
         best = cheapest_dates(prices)
-        video = None
-        remaining = CALENDAR_VIDEO_DEADLINE - (time.monotonic() - started)
-        if payload.get("video", False) and best and captcha is None and remaining > 5:
-            # Une page par jour : on ne filme que la recherche de la date la moins chère.
-            trip_days = payload.get("tripDays")
-            back = None
-            if trip_days is not None:
-                back = (date.fromisoformat(best[0]) + timedelta(days=trip_days)).isoformat()
-            try:
-                _, _, video = await asyncio.wait_for(
-                    browser.search(proxy=proxy, video=True, depart_date=best[0], return_date=back, **params),
-                    timeout=remaining,
-                )
-            except (asyncio.TimeoutError, RuntimeError, PlaywrightError):
-                LOGGER.warning("Vidéo du calendrier non enregistrée.", exc_info=True)
         return {
             "month": month,
             "currency": currency,
