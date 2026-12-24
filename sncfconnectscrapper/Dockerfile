@@ -23,6 +23,9 @@ COPY src ./src
 # Précharge le navigateur Camoucat, sa base geoip et son modèle d'empreinte dans
 # le cache de l'utilisateur d'exécution (~/.cache/camoucat), ainsi que le ffmpeg
 # Playwright nécessaire à l'enregistrement vidéo.
+# Les étapes précédentes (root) écrivent dans XDG_CACHE_HOME : le cache doit être
+# rendu à `bun`, sinon il ne peut pas y créer le dossier de Camoucat.
+RUN mkdir -p /home/bun/.cache && chown -R bun:bun /home/bun/.cache
 USER bun
 RUN bun node_modules/camoucat/cli.js fetch \
     && bun node_modules/playwright-core/cli.js install ffmpeg --no-progress
