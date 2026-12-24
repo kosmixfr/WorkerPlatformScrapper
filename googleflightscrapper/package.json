@@ -1,0 +1,18 @@
+{
+  "name": "google-flights-worker",
+  "type": "module",
+  "scripts": {
+    "start": "bun run src/index.ts",
+    "check": "bunx tsc --noEmit",
+    "smoke": "bun run src/smoke.ts"
+  },
+  "dependencies": {
+    "@warm-scraper/container-sdk": "^0.1.0",
+    "camoucat": "0.5.12",
+    "playwright-core": "1.62.1"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.8.3"
+  }
+}

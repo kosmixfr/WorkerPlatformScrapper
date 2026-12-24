@@ -1,91 +1,104 @@
 # Worker Google Flights pour PlatformScrapper
 
-Worker **Python** qui ouvre Google Flights dans un Chromium piloté par
-[Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright-python) (version
-furtive de Playwright), affiché sur un écran virtuel (Xvfb), et analyse les
-résultats avec Scrapling.
+Worker **TypeScript** (Bun, [`@warm-scraper/container-sdk`](../.claude/skills/warm-worker/SKILL.md))
+qui garde un Firefox furtif [Camoucat](https://www.npmjs.com/package/camoucat)
+(identique à [`sncfconnectscrapper`](../sncfconnectscrapper/README.md)) ouvert
+sur Google Flights, affiché sur un écran virtuel (Xvfb).
 
-L'extension officielle **CapSolver** est chargée dans le navigateur pour résoudre
-automatiquement les CAPTCHA lorsque la clé `CAPSOLVER_API_KEY` est fournie dans
-l'environnement. Sans clé, ou si la résolution échoue, la page reste ouverte et
-peut être résolue à la main via noVNC.
+## Architecture (rapide, fiable, complet)
+
+- **Même navigateur furtif que `sncfconnectscrapper`** : Camoucat (Firefox patché
+  avec empreinte Windows cohérente, sans surcharge CDP), `exclude_addons: ["UBO"]`
+  pour éviter les blocages au démarrage, WebRTC coupé lorsqu'un proxy est utilisé,
+  profil persistant pour conserver consentement et cookies.
+- **Recherches ultra-rapides par SSR in-page** : `search_flights`, `get_return_flights`
+  et `search_airports` exécutent des appels `fetch()` directement depuis la page
+  chaude (cookies et empreinte TLS du navigateur), sans rechargement complet ni
+  analyse fragile du DOM : ~50 ms pour l'auto-complétion d'aéroports (cachée 24 h),
+  ~0,7 à 1,5 s pour une recherche de vols complète.
+- **Analyse structurée des données JSON Google** (`ds:1`, `GetShoppingResults`,
+  `GetBookingResults`, `GetCalendarPicker`, `H028ib`) : segments individuels,
+  numéros de vol, appareils, espace aux jambes, escales détaillées, émissions CO2,
+  fourchette et historique de prix, compagnies disponibles, vols retour assortis
+  et options de réservation compagnies/agences.
+- **Calendrier hybride fiable** : tente d'abord `GetCalendarPicker` (1 requête)
+  en aller simple, puis bascule automatiquement en mode `live` (SSR parallèle,
+  4 requêtes simultanées, ~7–9 s le mois) si Google refuse le sélecteur ou en
+  aller-retour (`tripDays`).
+- **Extension Firefox CapSolver (AMO)** : téléchargée dans l'image Docker et
+  configurée au démarrage depuis `CAPSOLVER_API_KEY` (jamais écrite dans l'image
+  ni les logs). En cas de CAPTCHA non résolu, la page reste ouverte, le hook
+  `solveCaptcha` (`src/captcha.ts`) est appelé et un lien noVNC est renvoyé.
 
 ## Fonctions
 
 | Fonction | Rôle |
 | --- | --- |
-| `search_flights` | Vols avec prix, compagnie, horaires, escales, durée et vidéo en option. |
-| `price_calendar` | Prix le plus bas de chaque jour d'un mois, en données et en texte, avec vidéo en option. |
-| `open_desktop` | Lien noVNC (1 h) pour voir le navigateur en direct. |
-| `test_search` | Test planifiable : CDG → JFK dans 45 jours. |
+| `search_flights` | Recherche complète de vols (aéroports IATA, codes métro ou noms de villes, tous filtres, tri, segments, escales, CO2, analyse tarifaire, jetons retour/réservation, vidéo en option). |
+| `get_return_flights` | Vols retour assortis à un vol aller via `returnSearchToken`, avec prix aller-retour exacts et `bookingToken`. |
+| `get_booking_options` | Options de réservation d'un vol (`bookingToken`) : tarifs compagnies (Basic/Main/Flex…) et agences en ligne, bagages, remboursement, modification, siège et liens directs. |
+| `price_calendar` | Prix le plus bas de chaque jour d'un mois (aller simple ou aller-retour `tripDays`), liens directs, grille texte et repli SSR automatique. |
+| `search_airports` | Auto-complétion d'aéroports, villes et régions (codes IATA + identifiants Freebase `/m/...`, anglais et français). |
+| `open_desktop` | Lien noVNC (1 h) pour voir le navigateur en direct et résoudre un CAPTCHA à la main. |
+| `test_search` | Test planifiable (`exposeTest`) : `CDG → JFK` dans 45 jours avec vérification des prix et segments. |
+
+### Recherche de vols (`search_flights`)
 
 ```json
-{ "origin": "CDG", "destination": "JFK", "departDate": "2027-02-10", "returnDate": "2027-02-17", "maxResults": 10 }
+{
+  "origin": "Paris",
+  "destination": "New York",
+  "departDate": "2027-02-10",
+  "returnDate": "2027-02-17",
+  "maxStops": 1,
+  "sortBy": "price",
+  "maxResults": 15
+}
 ```
 
-`returnDate` absente, vide (`""`) ou nulle : aller simple.
-`origin` et `destination` sont des codes d'aéroport, pas de ville. En
-aller-retour, la liste contient les vols aller et le prix est celui de
-l'aller-retour.
+- `origin` / `destination` : code IATA d'aéroport (`CDG`, `JFK`), code métro (`PAR`, `NYC`),
+  identifiant Freebase (`/m/05qtj`) ou nom de ville en français/anglais (`Paris`, `New York`, `Lisbonne`, `Tokyo`).
+- `returnDate` absente, vide (`""`) ou nulle : aller simple.
+- `sortBy` : `best` (ordre Google, défaut), `price`, `departure`, `arrival`, `duration`, `emissions`.
+- En aller simple, chaque vol renvoie un `bookingToken` (à passer à `get_booking_options`).
+  En aller-retour, chaque vol aller renvoie un `returnSearchToken` (à passer à `get_return_flights`,
+  dont les vols retour portent chacun un `bookingToken`).
 
-### Calendrier des tarifs
+### Passagers, classe et filtres
+
+- **Passagers** : `adults` (1–9), `children` (0–8), `infantsInSeat` (0–8), `infantsOnLap` (0–8 ;
+  9 passagers max au total, un adulte minimum par nourrisson sur les genoux).
+- **Classe** : `cabin` (`economy`, `premium_economy`, `business`, `first`).
+- **Filtres** (appliqués aux deux trajets en aller-retour) :
+  - `maxStops` (`0`, `1` ou `2`)
+  - `airlines` / `excludeAirlines` (codes IATA ou `ONEWORLD`, `SKYTEAM`, `STAR_ALLIANCE`)
+  - `connectingAirports` / `excludeConnectingAirports` (codes IATA)
+  - `earliestDepartureHour` / `latestDepartureHour` (0–23)
+  - `earliestArrivalHour` / `latestArrivalHour` (0–23)
+  - `maxDurationMinutes`, `minLayoverMinutes`, `maxLayoverMinutes`
+  - `lessEmissionsOnly`, `maxPrice`, `carryOnBags`, `checkedBags`
+  - `hideSeparateAndSelfTransfer`, `excludeBasicEconomy`
+- **Divers** : `currency` (défaut `EUR`), `maxResults` (1–100, défaut `15`), `video` (défaut `false`), `useHostProxy` (défaut `true`).
+
+### Calendrier des tarifs (`price_calendar`)
 
 ```json
-{ "origin": "CDG", "destination": "JFK", "month": "2027-01" }
+{ "origin": "CDG", "destination": "JFK", "month": "2027-03", "tripDays": 7 }
 ```
 
-`tripDays` (0-90) passe en aller-retour : retour ce nombre de jours après chaque
-départ. Passagers, classe, filtres, `currency`, `video` et `useHostProxy`
-s'utilisent comme pour `search_flights`.
-
-La réponse contient `days` (`date`, `price`), `cheapestPrice`, `cheapestDates`,
-une grille texte `calendar` et `videoUrl`. Dans la grille, `*` marque
-le moins cher, `–` un jour sans prix et `?` une date absente du calendrier (ces dates sont
-aussi listées dans `failedDates`, avec `warning`).
-
-Les prix viennent du sélecteur de dates de Google Flights : **une seule page** par
-appel, sans recherche jour par jour. Ils peuvent différer de l'onglet « Cheapest »
-d'une recherche (455 € contre 323 € pour un même jour lors d'un essai).
-
-Si Google refuse ces prix au navigateur, la fonction échoue avec un message clair ;
-elle ne lance aucune recherche de remplacement. Ces refus sont fréquents dans le
-conteneur, et l'aller-retour (`tripDays`) a aussi été refusé dans un navigateur
-ordinaire où l'aller simple passait.
-
-Essai sans la plateforme : `python -m worker.smoke CDG JFK 2027-01` (grille
-affichée).
-
-### Passagers et classe
-
-`adults` (1-9), `children`, `infantsInSeat`, `infantsOnLap` (9 passagers max
-au total, un adulte minimum par nourrisson sur les genoux), `cabin`
-(`economy`, `premium_economy`, `business`, `first`).
-
-### Filtres (appliqués aux deux trajets en aller-retour)
-
-| Champ | Rôle |
-| --- | --- |
-| `maxStops` | Escales maximales par trajet : `0`, `1` ou `2`. |
-| `airlines` / `excludeAirlines` | Compagnies à inclure/exclure (codes IATA ou `ONEWORLD`, `SKYTEAM`, `STAR_ALLIANCE`). |
-| `connectingAirports` / `excludeConnectingAirports` | Aéroports d'escale autorisés/exclus (codes IATA). |
-| `earliestDepartureHour` / `latestDepartureHour` | Fenêtre d'heure locale de départ (0-23). |
-| `earliestArrivalHour` / `latestArrivalHour` | Fenêtre d'heure locale d'arrivée (0-23). |
-| `maxDurationMinutes` | Durée totale maximale du trajet. |
-| `minLayoverMinutes` / `maxLayoverMinutes` | Durée d'escale minimale/maximale. |
-| `lessEmissionsOnly` | Uniquement les vols à émissions réduites. |
-| `maxPrice` | Prix maximal affiché, dans la devise `currency`. |
-| `carryOnBags` / `checkedBags` | Bagages cabine/soute à inclure dans les prix. |
-| `hideSeparateAndSelfTransfer` | Masquer billets séparés et correspondances autogérées. |
-| `excludeBasicEconomy` | Exclure les tarifs Basic Economy. |
-
-Divers : `currency`, `maxResults`, `video`, `useHostProxy`.
+- `tripDays` (0–90) passe en aller-retour (retour ce nombre de jours après chaque départ).
+- `source` :
+  - `auto` (défaut) : utilise `GetCalendarPicker` en aller simple avec repli automatique en `live` si Google refuse ; utilise directement `live` en aller-retour.
+  - `picker` : sélecteur de dates Google uniquement (1 seule requête).
+  - `live` : prix réels jour par jour via SSR parallèle (4 requêtes simultanées).
+- Chaque entrée de `days` fournit `{ date, returnDate, price, url }`, accompagnée de `cheapestPrice`, `cheapestDates`, `cheapestUrl`, `failedDates`, `sourceUsed` et de la grille texte `calendar` (`*` marque le moins cher).
 
 ### Vidéo
 
-Avec `"video": true` (désactivé par défaut), la page de recherche est filmée par
-le navigateur, l'enregistrement WebM est stocké dans le KV store
-(`videos/<uuid>.webm`) et `videoUrl` donne son lien public, valable 1 h.
-`price_calendar` filme le sélecteur de dates.
+Avec `"video": true` (désactivé par défaut), le navigateur ouvre la page réelle,
+filme en WebM (via le `ffmpeg` Playwright préinstallé dans l'image), stocke la vidéo
+dans le KV store (`videos/<uuid>.webm`) et renvoie `videoUrl` (lien public valable 1 h).
+En cas d'erreur KV ou d'enregistrement, la recherche aboutit tout de même avec `videoUrl: null`.
 
 ## Construction et lancement
 
@@ -93,61 +106,55 @@ le navigateur, l'enregistrement WebM est stocké dans le KV store
 docker build -t google-flights-worker:latest googleflightscrapper
 ```
 
-L'image contient Patchright + Chromium et l'extension CapSolver v1.17.2
-(téléchargée depuis GitHub et vérifiée par empreinte SHA-256). Elle ne contient
-**aucune clé API**.
-
 Sur la plateforme : créer une instance avec cette image, régler `timeoutMs` sur
-`180000` (la résolution d'un CAPTCHA peut prendre plusieurs dizaines de
-secondes), ajouter les variables d'environnement dans l'onglet Configuration,
-puis démarrer l'instance.
+`120000` (ou `180000` avec résolution CAPTCHA), ajouter les variables
+d'environnement dans l'onglet Configuration, puis démarrer l'instance.
+Avec le build de la plateforme (`POST /v1/builds`), passer `"context": "googleflightscrapper"`.
 
 | Variable | Défaut | Rôle |
 | --- | --- | --- |
-| `CAPSOLVER_API_KEY` | — | Clé API CapSolver. Absente : extension désactivée, CAPTCHA manuel via noVNC. |
-| `CAPSOLVER_TIMEOUT_SECONDS` | `120` | Délai maximal laissé à CapSolver pour résoudre un CAPTCHA. |
-| `CAPSOLVER_EXTENSION_PATH` | `/opt/capsolver-extension` | Dossier de l'extension Chrome décompressée. |
-| `GOOGLE_FLIGHTS_PROFILE_DIR` | `/tmp/google-flights-profile` | Profil Chromium persistant (cookies, stockage de l'extension). |
+| `CAPSOLVER_API_KEY` | — | Clé API CapSolver (alias : `CAPSOLVER_KEY`, `CAPSOLVER_CLIENT_KEY`, `CAPSOLVER_APIKEY`). Absente : CAPTCHA manuel via noVNC. |
+| `CAPSOLVER_TIMEOUT_SECONDS` | `120` | Délai maximal laissé à CapSolver pour résoudre un CAPTCHA `/sorry`. |
+| `CAPSOLVER_ADDON_DIR` | `/app/addons/capsolver` | Dossier de l'extension Firefox CapSolver décompressée. |
+| `GOOGLE_FLIGHTS_PROFILE_DIR` | `/tmp/google-flights-profile` | Profil Firefox Camoucat persistant. |
+| `GOOGLE_FLIGHTS_HEADLESS` | `0` | Mettre à `1` pour un test local sans écran (non recommandé en conteneur : Xvfb est utilisé). |
 
-La clé API n'est jamais écrite dans l'image, le code ou les logs : elle est lue
-dans `os.environ` au démarrage du navigateur, puis injectée dans
-`chrome.storage.local` de l'extension. Avec le build de la plateforme
-(`POST /v1/builds`), passer `"context": "googleflightscrapper"`.
+### Essais locaux (sans la plateforme)
 
-Essai d'une recherche sans la plateforme (Docker) :
+```bash
+cd googleflightscrapper
+bun install
+bun run check
+
+# Recherche aller simple / aller-retour
+bun run smoke CDG JFK 2027-02-10
+bun run smoke Paris "New York" 2027-02-10 2027-02-17
+
+# Auto-complétion d'aéroports
+bun run smoke --airports Tokyo
+
+# Calendrier des tarifs (aller simple / aller-retour 7 jours)
+bun run smoke CDG JFK 2027-03
+bun run smoke CDG JFK 2027-03 7
+```
+
+Essai Docker sans la plateforme :
 
 ```bash
 docker run --rm --shm-size=256m -e CAPSOLVER_API_KEY="$CAPSOLVER_API_KEY" \
-  google-flights-worker:latest sh start.sh python -m worker.smoke CDG JFK 2027-02-10
-```
-
-En local (hors Docker), installer les dépendances et Chromium Patchright, puis
-indiquer un dossier d'extension CapSolver décompressé :
-
-```bash
-pip install -r requirements.txt
-patchright install chromium
-export CAPSOLVER_EXTENSION_PATH=/chemin/vers/capsolver-extension
-export CAPSOLVER_API_KEY=...
-python -m worker.smoke CDG JFK 2027-02-10
+  google-flights-worker:latest sh start.sh bun run src/smoke.ts CDG JFK 2027-02-10
 ```
 
 ## Limites
 
-- **Patchright** réduit les signaux d'automatisation détectables, sans garantir
-  l'absence de CAPTCHA ni de blocage.
-- **CapSolver** nécessite une clé valide et du crédit sur le compte CapSolver.
-  L'extension résout les CAPTCHA reCAPTCHA/Turnstile pris en charge ; en cas
-  d'échec ou de délai dépassé, `search_flights` renvoie un lien noVNC et la page
-  reste ouverte pour une résolution manuelle. Le stockage et les appels à l'API
-  CapSolver passent par le proxy de l'instance lorsqu'il est configuré.
-- **Vidéo** : si l'enregistrement, le stockage KV ou la génération de l'URL
-  publique échoue, la recherche réussit quand même avec `videoUrl: null`.
-- **Fiabilité** : Google répond parfois « Oops, something went wrong » à ce
-  navigateur. Le worker recharge une fois puis renvoie l'erreur.
-- **Sans interface** (`headless`), Google Flights sert une page vide : d'où Xvfb.
-- Peu de recherches rapprochées : une trentaine d'essais en une demi-heure a
-  suffi pour déclencher un CAPTCHA.
+- **CAPTCHA Google (`/sorry`)** : des rafales répétées depuis une même IP peuvent
+  déclencher un reCAPTCHA. L'extension CapSolver tente de le résoudre
+  automatiquement ; sans clé ou en cas d'échec, la page reste ouverte pour une
+  résolution manuelle via noVNC (`src/captcha.ts` peut notifier votre téléphone).
+- **Options de réservation (`get_booking_options`)** : Google refuse parfois
+  `GetBookingResults` sur certains tarifs low-cost ou billets séparés ; le worker
+  réessaie une fois avant de renvoyer un message clair (et `bookingUrl` reste
+  toujours utilisable directement dans un navigateur).
+- **Structures internes non documentées** : Google peut modifier le schéma de
+  `ds:1` ou des RPC sans préavis.
 - Les conditions d'utilisation de Google encadrent l'accès automatisé.
-- L'analyse dépend des libellés anglais de la page ; un changement de Google peut
-  la casser.

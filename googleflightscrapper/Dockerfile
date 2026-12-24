@@ -1,40 +1,40 @@
-FROM python:3.13-slim-bookworm
+FROM oven/bun:1.4.4
 
-ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PIP_NO_CACHE_DIR=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
-    DISPLAY=:99 \
-    CAPSOLVER_EXTENSION_PATH=/opt/capsolver-extension \
+ENV DISPLAY=:99 \
+    XDG_CACHE_HOME=/home/bun/.cache \
+    PLAYWRIGHT_BROWSERS_PATH=/home/bun/.cache/ms-playwright \
     GOOGLE_FLIGHTS_PROFILE_DIR=/tmp/google-flights-profile
 
-# Chromium (via Patchright, Playwright furtif), bibliothèques système, écran virtuel et VNC.
-COPY requirements.txt /tmp/requirements.txt
-RUN pip install --retries 5 -r /tmp/requirements.txt \
-    && patchright install --with-deps chromium \
-    && apt-get update \
-    && apt-get install -y --no-install-recommends xvfb x11vnc \
-    && rm -rf /var/lib/apt/lists/* /tmp/requirements.txt
-
-# Extension officielle CapSolver, chargée décompressée avec --load-extension.
-# Aucune clé n'est copiée dans l'image : elle est lue à l'exécution dans
-# CAPSOLVER_API_KEY puis injectée dans le stockage de l'extension.
-RUN python -c "import hashlib, io, urllib.request, zipfile; \
-    url = 'https://github.com/capsolver/capsolver-browser-extension/releases/download/v1.17.2/CapSolver.Browser.Extension-chrome-v1.17.2.zip'; \
-    data = urllib.request.urlopen(url, timeout=120).read(); \
-    digest = hashlib.sha256(data).hexdigest(); \
-    assert digest == '7a12e625d30348ee97d630168976da4661e0c74ea32ccfa86396f35c13ceb451', digest; \
-    zipfile.ZipFile(io.BytesIO(data)).extractall('/opt/capsolver-extension')"
-
-# Utilisateur non-root ; Xvfb a besoin du répertoire des sockets X11.
-RUN useradd --create-home --uid 1000 worker \
+# Écran virtuel et VNC (Camoucat n'est pas lancé en mode « headless »), puis
+# dépendances système du Firefox furtif Camoucat.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends xvfb x11vnc ca-certificates curl unzip \
+    && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix
 
 WORKDIR /app
-COPY worker ./worker
-COPY proto ./proto
-COPY start.sh ./start.sh
-USER worker
+COPY package.json bun.lock* ./
+RUN bun install --frozen-lockfile --production \
+    && bun node_modules/playwright-core/cli.js install-deps firefox
 
-CMD ["sh", "start.sh", "python", "-m", "worker"]
+COPY start.sh tsconfig.json ./
+COPY src ./src
+
+# Extension Firefox CapSolver (AMO), extraite pour Camoucat.
+# La clé API n'est jamais écrite dans l'image : elle est injectée au démarrage
+# depuis la variable d'environnement CAPSOLVER_API_KEY.
+RUN mkdir -p /app/addons/capsolver \
+    && curl -fsSL --retry 3 "https://addons.mozilla.org/firefox/downloads/latest/capsolver-captcha-solver/addon-latest.xpi" -o /tmp/capsolver.xpi \
+    && unzip -q /tmp/capsolver.xpi -d /app/addons/capsolver \
+    && test -f /app/addons/capsolver/manifest.json \
+    && rm -f /tmp/capsolver.xpi
+
+# Précharge le navigateur Camoucat, sa base geoip et son modèle d'empreinte dans
+# le cache de l'utilisateur d'exécution (~/.cache/camoucat), ainsi que le ffmpeg
+# Playwright nécessaire à l'enregistrement vidéo.
+RUN mkdir -p /home/bun/.cache && chown -R bun:bun /home/bun/.cache
+USER bun
+RUN bun node_modules/camoucat/cli.js fetch \
+    && bun node_modules/playwright-core/cli.js install ffmpeg --no-progress
+
+CMD ["sh", "start.sh", "bun", "run", "src/index.ts"]
