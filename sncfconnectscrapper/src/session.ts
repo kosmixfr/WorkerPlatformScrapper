@@ -9,12 +9,17 @@
  * ouverte pour une résolution à la main via noVNC.
  */
 
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { chromium, type BrowserContext, type Page } from "patchright";
 
 import { capSolverProxy, parseDataDomeCookie, solveDataDome } from "./capsolver";
 
 const HOME = "https://www.sncf-connect.com/";
 const PAGE_LIFETIME_MS = 15 * 60_000;
+/** Taille de la page, et donc de la vidéo enregistrée. */
+const VIEWPORT = { width: 1366, height: 800 };
 /** Requêtes simultanées : au-delà, le risque de CAPTCHA augmente pour un gain faible. */
 export const MAX_PARALLEL = 3;
 const HEADERS = ["x-bff-key", "x-client-channel", "x-client-app-id", "x-api-env", "x-market-locale"];
@@ -56,6 +61,8 @@ export class SncfSession {
   private captchaSolving?: Promise<void>;
   private readonly running = new Set<Promise<unknown>>();
   private queue: Promise<unknown> = Promise.resolve();
+  /** Un seul enregistrement vidéo à la fois sur la page partagée. */
+  private videoQueue: Promise<unknown> = Promise.resolve();
 
   /** Une seule page : son ouverture et le départ des requêtes se font un par un. */
   private serialize<T>(task: () => Promise<T>): Promise<T> {
@@ -90,7 +97,7 @@ export class SncfSession {
       headless: false,
       locale: "fr-FR",
       timezoneId: "Europe/Paris",
-      viewport: { width: 1366, height: 800 },
+      viewport: VIEWPORT,
       userAgent: SOLVER_USER_AGENT,
       args: ["--disable-dev-shm-usage"],
       ...(proxy ? { proxy } : {}),
@@ -183,6 +190,53 @@ export class SncfSession {
     } catch (error) {
       if (error instanceof CaptchaRequired) throw error;
       return fail(`échec de CapSolver : ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  /**
+   * Exécute `task` en filmant la page (WebM) ; les appels vidéo passent un par un.
+   * Si l'enregistrement échoue, la tâche continue et `video` vaut `null`.
+   */
+  async withVideo<T>(
+    proxy: Proxy | undefined,
+    task: () => Promise<T>,
+  ): Promise<{ value: T; video: Buffer | null }> {
+    const previous = this.videoQueue;
+    let release!: () => void;
+    this.videoQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      const page = await this.open(proxy);
+      const directory = await mkdtemp(join(tmpdir(), "sncf-video-"));
+      const path = join(directory, "video.webm");
+      let started = false;
+      let value: T | undefined;
+      let failure: unknown;
+      try {
+        try {
+          await page.screencast.start({ path, size: VIEWPORT });
+          started = true;
+        } catch (error) {
+          console.warn(
+            `[sncf-connect] enregistrement vidéo impossible : ${error instanceof Error ? error.message : error}`,
+          );
+        }
+        try {
+          value = await task();
+        } catch (error) {
+          failure = error;
+        }
+      } finally {
+        if (started) await page.screencast.stop().catch(() => {});
+      }
+      const video = started ? await readFile(path).catch(() => null) : null;
+      await rm(directory, { recursive: true, force: true }).catch(() => {});
+      if (failure !== undefined) throw failure;
+      return { value: value as T, video };
+    } finally {
+      release();
     }
   }
 

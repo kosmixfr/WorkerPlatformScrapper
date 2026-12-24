@@ -110,6 +110,28 @@ async function hostProxy(enabled: boolean, platform: PlatformContext): Promise<P
   return proxy.url ? { server: proxy.url, username: proxy.token ?? "", password: "" } : undefined;
 }
 
+async function storeVideo(video: Buffer, platform: PlatformContext): Promise<string | null> {
+  const key = `videos/${crypto.randomUUID()}.webm`;
+  try {
+    await platform.kv.setValue(key, video, { contentType: "video/webm" });
+    // Les écritures KV de la plateforme sont bufferisées : l'URL publique peut
+    // ne pas voir la clé immédiatement après Set.
+    for (let attempt = 0; attempt < 10; attempt++) {
+      try {
+        return (await platform.kv.getPublicUrl(key, { expiresIn: 3600 })).url;
+      } catch (error) {
+        if (attempt === 9) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }
+    }
+  } catch (error) {
+    console.warn(
+      `[sncf-connect] vidéo non stockée dans le KV public : ${error instanceof Error ? error.message : error}`,
+    );
+  }
+  return null;
+}
+
 /** Ajoute au message de CAPTCHA le lien pour le résoudre à la main. */
 async function withCaptchaLink<T>(platform: PlatformContext, task: () => Promise<T>): Promise<T> {
   try {
@@ -125,14 +147,13 @@ async function withCaptchaLink<T>(platform: PlatformContext, task: () => Promise
 }
 
 async function buildRoute(
-  input: { origin: string; destination: string; passengers: Passenger[]; directOnly: boolean; useHostProxy: boolean },
-  platform: PlatformContext,
+  input: { origin: string; destination: string; passengers: Passenger[]; directOnly: boolean },
+  proxy: Proxy | undefined,
 ): Promise<Route> {
   for (const { type, card } of input.passengers) {
     const required = card && CARDS[card].type;
     if (required && required !== type) throw new Error(`La carte ${card} est réservée au profil ${required}.`);
   }
-  const proxy = await hostProxy(input.useHostProxy, platform);
   const [origin, destination] = await Promise.all([
     resolvePlace(session, input.origin, proxy),
     resolvePlace(session, input.destination, proxy),
@@ -162,6 +183,7 @@ const searchInput = z.object({
     .describe("Date du retour, AAAA-MM-JJ. Absente, vide ou nulle : aller simple."),
   returnTime: time("Heure de départ minimale au retour, HH:MM."),
   maxResults: z.number().int().min(1).max(60).default(15).describe("Nombre maximal de trajets par sens."),
+  video: z.boolean().default(false).describe("Joindre une vidéo (WebM) de la recherche dans le navigateur."),
 });
 
 const searchOutput = z.object({
@@ -176,6 +198,7 @@ const searchOutput = z.object({
   links: z
     .array(z.object({ label: z.string().describe("Sujet."), url: z.string().describe("Adresse.") }))
     .describe("Liens d'information proposés par le site pour ce trajet."),
+  videoUrl: z.string().nullable().describe("Vidéo de la recherche, lien public valable 1 h."),
 });
 
 async function searchTrains(
@@ -189,34 +212,44 @@ async function searchTrains(
     if (back < input.date) throw new Error("La date de retour précède la date de l'aller.");
   }
   return withCaptchaLink(platform, async () => {
-    const trip = await buildRoute(input, platform);
-    const [outbound, inbound] = await Promise.all([
-      searchJourneys(session, trip, input.date, input.time, input.maxResults),
-      back
-        ? searchJourneys(
-            session,
-            { ...trip, origin: trip.destination, destination: trip.origin },
-            back,
-            input.returnTime,
-            input.maxResults,
-          )
-        : null,
-    ]);
+    const proxy = await hostProxy(input.useHostProxy, platform);
+    const run = async () => {
+      const trip = await buildRoute(input, proxy);
+      const [outbound, inbound] = await Promise.all([
+        searchJourneys(session, trip, input.date, input.time, input.maxResults),
+        back
+          ? searchJourneys(
+              session,
+              { ...trip, origin: trip.destination, destination: trip.origin },
+              back,
+              input.returnTime,
+              input.maxResults,
+            )
+          : null,
+      ]);
+      return {
+        origin: trip.origin.label,
+        destination: trip.destination.label,
+        currency: "EUR",
+        outbound: outbound.trains,
+        inbound: inbound?.trains ?? [],
+        nearbyDays: outbound.bestPrices,
+        messages: [...new Set([...outbound.messages, ...(inbound?.messages ?? [])])],
+        url: searchLink(
+          trip.origin,
+          trip.destination,
+          startTime(input.date, input.time),
+          back ? startTime(back, input.returnTime) : undefined,
+        ),
+        links: [...new Map([...outbound.links, ...(inbound?.links ?? [])].map((item) => [item.url, item])).values()],
+      };
+    };
+    const result = input.video
+      ? await session.withVideo(proxy, run)
+      : { value: await run(), video: null };
     return {
-      origin: trip.origin.label,
-      destination: trip.destination.label,
-      currency: "EUR",
-      outbound: outbound.trains,
-      inbound: inbound?.trains ?? [],
-      nearbyDays: outbound.bestPrices,
-      messages: [...new Set([...outbound.messages, ...(inbound?.messages ?? [])])],
-      url: searchLink(
-        trip.origin,
-        trip.destination,
-        startTime(input.date, input.time),
-        back ? startTime(back, input.returnTime) : undefined,
-      ),
-      links: [...new Map([...outbound.links, ...(inbound?.links ?? [])].map((item) => [item.url, item])).values()],
+      ...result.value,
+      videoUrl: result.video ? await storeVideo(result.video, platform) : null,
     };
   });
 }
@@ -236,6 +269,7 @@ worker.expose({
   input: z.object({
     ...route,
     month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).describe("Mois voulu, AAAA-MM."),
+    video: z.boolean().default(false).describe("Joindre une vidéo (WebM) du calendrier dans le navigateur."),
   }),
   output: z.object({
     origin: z.string().describe("Ville ou gare de départ retenue."),
@@ -246,23 +280,34 @@ worker.expose({
     cheapestDates: z.array(z.string()).describe("Dates à ce prix."),
     failedDates: z.array(z.string()).describe("Dates dont le prix n'a pas été obtenu."),
     cheapestUrl: link("Lien vers les trains du premier jour le moins cher."),
+    videoUrl: z.string().nullable().describe("Vidéo du calendrier, lien public valable 1 h."),
   }),
   async handler(input, platform) {
     if (input.month < parisToday().slice(0, 7)) throw new Error(`Le mois ${input.month} est passé.`);
     return withCaptchaLink(platform, async () => {
-      const trip = await buildRoute(input, platform);
-      const { days, failedDates } = await monthPrices(session, trip, input.month);
-      const known = days.flatMap((day) => (day.price === null ? [] : [day.price]));
-      const cheapestPrice = known.length ? Math.min(...known) : null;
+      const proxy = await hostProxy(input.useHostProxy, platform);
+      const run = async () => {
+        const trip = await buildRoute(input, proxy);
+        const { days, failedDates } = await monthPrices(session, trip, input.month);
+        const known = days.flatMap((day) => (day.price === null ? [] : [day.price]));
+        const cheapestPrice = known.length ? Math.min(...known) : null;
+        return {
+          origin: trip.origin.label,
+          destination: trip.destination.label,
+          currency: "EUR",
+          days,
+          cheapestPrice,
+          cheapestDates: days.filter((day) => day.price !== null && day.price === cheapestPrice).map((day) => day.date),
+          failedDates,
+          cheapestUrl: days.find((day) => day.price !== null && day.price === cheapestPrice)?.url ?? null,
+        };
+      };
+      const result = input.video
+        ? await session.withVideo(proxy, run)
+        : { value: await run(), video: null };
       return {
-        origin: trip.origin.label,
-        destination: trip.destination.label,
-        currency: "EUR",
-        days,
-        cheapestPrice,
-        cheapestDates: days.filter((day) => day.price !== null && day.price === cheapestPrice).map((day) => day.date),
-        failedDates,
-        cheapestUrl: days.find((day) => day.price !== null && day.price === cheapestPrice)?.url ?? null,
+        ...result.value,
+        videoUrl: result.video ? await storeVideo(result.video, platform) : null,
       };
     });
   },

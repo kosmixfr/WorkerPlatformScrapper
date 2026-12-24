@@ -23,7 +23,7 @@ l'API interne du site depuis cette page.
 - `origin` / `destination` : ville ou gare en toutes lettres. La réponse indique le
   lieu retenu ; en cas de doute, utiliser le libellé exact de `search_stations`.
 - `time` / `returnTime` (`HH:MM`, heure de Paris) : départ au plus tôt.
-- `maxResults` (1-60, défaut 15) par sens, `directOnly`, `useHostProxy`.
+- `maxResults` (1-60, défaut 15) par sens, `directOnly`, `useHostProxy`, `video`.
 - `passengers` (1-9) : `young` (4-29 ans), `adult` (30-59 ans), `senior` (60 ans et plus) ;
   cartes `avantage_jeune`, `avantage_adulte`, `avantage_senior`, `liberte`.
 - Les prix sont en euros, pour **tous les voyageurs** de la recherche. Une offre
@@ -45,6 +45,14 @@ SNCF Connect ne propose pas de lien vers un billet ou un train précis.
 
 `price_calendar` prend les mêmes voyageurs et `month` (`AAAA-MM`) à la place des
 dates ; un mois coûte environ 5 requêtes, envoyées 3 à la fois au plus.
+
+### Vidéo
+
+Avec `"video": true` (désactivé par défaut), `search_trains` et `price_calendar`
+filment la page du navigateur (WebM) pendant la recherche. L'enregistrement est
+stocké dans le KV store (`videos/<uuid>.webm`) et `videoUrl` donne son lien
+public, valable 1 h. Si l'enregistrement, le stockage KV ou la génération de
+l'URL publique échoue, la recherche réussit quand même avec `videoUrl: null`.
 
 ## Construction et lancement
 
@@ -85,6 +93,9 @@ Vérification des types : `bun install && bun run check`.
 - **Page figée** : lors d'essais de réouvertures répétées, la page s'est parfois
   figée, cause non établie. Le worker abandonne alors l'appel (25 s au plus) et
   repart d'un navigateur neuf au suivant.
+- **Vidéo** : l'enregistrement filme la page partagée (accueil SNCF Connect et
+  éventuel CAPTCHA), pas une vue dédiée aux résultats puisque le worker interroge
+  l'API interne depuis cette page.
 - **API interne non documentée** : SNCF peut la changer sans préavis.
 - **Calendrier** : il reprend le bandeau des 7 jours du site, qui ne donne pas
   toujours de prix (aucun sur Brest → Nice lors des essais) : `price` vaut alors `null`.
