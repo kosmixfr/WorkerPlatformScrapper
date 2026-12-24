@@ -4,24 +4,42 @@
  * Les appels à l'API interne du site partent de la page elle-même : ils portent
  * ses cookies, sa clé publique `x-bff-key` (relevée au chargement, jamais écrite
  * dans le code) et passent par la protection DataDome comme ceux du site. Un
- * CAPTCHA n'est pas contourné : la page reste ouverte pour une résolution à la
- * main via noVNC.
+ * CAPTCHA DataDome est résolu par CapSolver (`CAPSOLVER_API_KEY`), dont le cookie
+ * est réinjecté dans le navigateur ; sans clé ou sans proxy, la page reste
+ * ouverte pour une résolution à la main via noVNC.
  */
 
 import { chromium, type BrowserContext, type Page } from "patchright";
+
+import { capSolverProxy, parseDataDomeCookie, solveDataDome } from "./capsolver";
 
 const HOME = "https://www.sncf-connect.com/";
 const PAGE_LIFETIME_MS = 15 * 60_000;
 /** Requêtes simultanées : au-delà, le risque de CAPTCHA augmente pour un gain faible. */
 export const MAX_PARALLEL = 3;
 const HEADERS = ["x-bff-key", "x-client-channel", "x-client-app-id", "x-api-env", "x-market-locale"];
+/** CapSolver n'accepte que certains user-agents (Windows/macOS) ; le conteneur, lui, est sous Linux. */
+const SOLVER_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36";
 
 export type Proxy = { server: string; username: string; password: string };
 
 export class CaptchaRequired extends Error {
-  constructor() {
-    super("SNCF Connect demande une vérification (CAPTCHA DataDome).");
+  constructor(reason?: string) {
+    super(
+      reason
+        ? `SNCF Connect demande une vérification (CAPTCHA DataDome) : ${reason}.`
+        : "SNCF Connect demande une vérification (CAPTCHA DataDome).",
+    );
   }
+}
+
+/** Retrouve l'URL du challenge DataDome dans un texte, une page ou une requête. */
+function extractCaptchaUrl(text: string): string | undefined {
+  const normalised = text.replace(/\\u002[fF]/g, "/").replace(/\\\//g, "/").replace(/&amp;/g, "&");
+  const match = normalised.match(/(https?:)?\/\/[^\s"'<>\\]*captcha-delivery\.com[^\s"'<>\\]*/);
+  const url = match?.[0].replace(/[),.]+$/, "");
+  return url?.startsWith("//") ? `https:${url}` : url;
 }
 
 export class SncfSession {
@@ -33,6 +51,9 @@ export class SncfSession {
   private blocked = false;
   /** Une requête a échoué ou figé : le prochain appel repart d'un navigateur neuf. */
   private broken = false;
+  private seenCaptchaUrl?: string;
+  /** Un seul appel CapSolver à la fois, partagé par les requêtes qui rencontrent le même CAPTCHA. */
+  private captchaSolving?: Promise<void>;
   private readonly running = new Set<Promise<unknown>>();
   private queue: Promise<unknown> = Promise.resolve();
 
@@ -50,6 +71,7 @@ export class SncfSession {
     this.context = undefined;
     this.page = undefined;
     this.headers = undefined;
+    this.seenCaptchaUrl = undefined;
     this.broken = false;
   }
 
@@ -69,6 +91,7 @@ export class SncfSession {
       locale: "fr-FR",
       timezoneId: "Europe/Paris",
       viewport: { width: 1366, height: 800 },
+      userAgent: SOLVER_USER_AGENT,
       args: ["--disable-dev-shm-usage"],
       ...(proxy ? { proxy } : {}),
     });
@@ -91,8 +114,81 @@ export class SncfSession {
     }
   }
 
+  /** Cherche l'URL du challenge DataDome, en laissant le temps à la page de l'afficher. */
+  private async findCaptchaUrl(page: Page, text?: string): Promise<string | undefined> {
+    if (text) {
+      const found = extractCaptchaUrl(text);
+      if (found) return found;
+    }
+    const deadline = Date.now() + 5_000;
+    let lastContentCheck = 0;
+    while (Date.now() < deadline) {
+      const direct = [this.seenCaptchaUrl, page.url(), ...page.frames().map((frame) => frame.url())].find((url) =>
+        url?.includes("captcha-delivery"),
+      );
+      if (direct) return direct;
+      if (Date.now() - lastContentCheck > 500) {
+        lastContentCheck = Date.now();
+        const found = extractCaptchaUrl(await page.content().catch(() => ""));
+        if (found) return found;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+    return extractCaptchaUrl(await page.content().catch(() => ""));
+  }
+
+  private solveCaptcha(page: Page, text?: string): Promise<void> {
+    if (this.captchaSolving) return this.captchaSolving;
+    const task: Promise<void> = this.runSolver(page, text).finally(() => {
+      if (this.captchaSolving === task) this.captchaSolving = undefined;
+    });
+    this.captchaSolving = task;
+    return task;
+  }
+
+  private async runSolver(page: Page, text?: string): Promise<void> {
+    const apiKey = process.env.CAPSOLVER_API_KEY?.trim();
+    const proxy = this.proxy;
+    const fail = async (reason: string): Promise<never> => {
+      this.blocked = true;
+      this.headers = undefined;
+      await page.bringToFront().catch(() => {});
+      throw new CaptchaRequired(reason);
+    };
+    if (!apiKey) return fail("clé CAPSOLVER_API_KEY absente");
+    if (!proxy) return fail("aucun proxy (CapSolver exige le proxy du navigateur)");
+    try {
+      const captchaUrl = await this.findCaptchaUrl(page, text);
+      if (!captchaUrl) return fail("URL du challenge DataDome introuvable");
+      if (/[?&]t=bv(?:&|$)/.test(captchaUrl)) {
+        return fail("adresse IP bloquée par DataDome (t=bv), changez de proxy");
+      }
+      const userAgent = (await page.evaluate(() => navigator.userAgent).catch(() => "")) || SOLVER_USER_AGENT;
+      const content = await page.content().catch(() => "");
+      const html = content.includes("captcha-delivery") ? content : undefined;
+      const cookie = await solveDataDome({
+        apiKey,
+        captchaUrl,
+        userAgent,
+        proxy: capSolverProxy(proxy),
+        html,
+      });
+      const { name, value } = parseDataDomeCookie(cookie);
+      if (!this.context) throw new Error("Navigateur fermé pendant la résolution du CAPTCHA.");
+      await this.context.addCookies([{ name, value, url: HOME }]);
+      this.blocked = false;
+      this.loadedAt = 0;
+      this.headers = undefined;
+      this.seenCaptchaUrl = undefined;
+    } catch (error) {
+      if (error instanceof CaptchaRequired) throw error;
+      return fail(`échec de CapSolver : ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   private async load(proxy?: Proxy): Promise<Page> {
     if (!this.context || this.broken || JSON.stringify(proxy) !== JSON.stringify(this.proxy)) await this.launch(proxy);
+    if (this.captchaSolving) await this.captchaSolving;
     // Après un CAPTCHA, on ne recharge pas : la personne est peut-être en train de le résoudre.
     const fresh = this.blocked || Date.now() - this.loadedAt < PAGE_LIFETIME_MS;
     if (this.page && !this.page.isClosed() && this.headers && fresh) return this.page;
@@ -101,35 +197,44 @@ export class SncfSession {
     if (!this.page || this.page.isClosed()) {
       this.page = await this.context!.newPage();
       this.page.on("request", (request) => {
+        const url = request.url();
+        if (url.includes("captcha-delivery")) this.seenCaptchaUrl = url;
         const sent = request.headers();
-        if (request.url().includes("/bff/api/") && sent["x-bff-key"]) {
+        if (url.includes("/bff/api/") && sent["x-bff-key"]) {
           this.headers = Object.fromEntries(HEADERS.flatMap((name) => (sent[name] ? [[name, sent[name]]] : [])));
         }
       });
     }
+    const page = this.page;
     // CAPTCHA affiché dès l'accueil et pas encore résolu : on laisse la page en place.
-    if (this.blocked && this.page.frames().some((frame) => frame.url().includes("captcha-delivery"))) {
+    if (this.blocked && page.frames().some((frame) => frame.url().includes("captcha-delivery"))) {
       throw new CaptchaRequired();
     }
-    this.headers = undefined;
-    const ready = this.page
-      .waitForRequest((request) => request.url().includes("/bff/api/") && "x-bff-key" in request.headers(), {
-        timeout: 15_000,
-      })
-      .then(() => true, () => false);
-    const response = await this.page.goto(HOME, { waitUntil: "domcontentloaded", timeout: 20_000 });
-    if (!(await ready) || !this.headers) {
-      if (response?.status() === 403) {
-        this.blocked = true;
-        await this.page.bringToFront();
-        throw new CaptchaRequired();
+    for (let solved = 0; ; solved++) {
+      this.headers = undefined;
+      this.seenCaptchaUrl = undefined;
+      const ready = page
+        .waitForRequest((request) => request.url().includes("/bff/api/") && "x-bff-key" in request.headers(), {
+          timeout: 15_000,
+        })
+        .then(() => true, () => false);
+      const response = await page.goto(HOME, { waitUntil: "domcontentloaded", timeout: 20_000 });
+      if (!(await ready) || !this.headers) {
+        if (response?.status() === 403) {
+          this.blocked = true;
+          this.headers = undefined;
+          if (solved >= 2) throw new Error("SNCF Connect demande encore un CAPTCHA après résolution.");
+          await this.solveCaptcha(page);
+          continue;
+        }
+        throw new Error(`SNCF Connect n'a pas chargé son application (statut ${response?.status() ?? "inconnu"}).`);
       }
-      throw new Error(`SNCF Connect n'a pas chargé son application (statut ${response?.status() ?? "inconnu"}).`);
+      // La bannière de cookies reste sans réponse : rien n'est accepté, et elle ne gêne pas les appels.
+      // Ne pas attendre son bouton : absent aux visites suivantes, cette attente figeait la page.
+      this.loadedAt = Date.now();
+      this.blocked = false;
+      return page;
     }
-    // La bannière de cookies reste sans réponse : rien n'est accepté, et elle ne gêne pas les appels.
-    // Ne pas attendre son bouton : absent aux visites suivantes, cette attente figeait la page.
-    this.loadedAt = Date.now();
-    return this.page;
   }
 
   /** Lance la requête depuis la page ; une page figée ne doit pas bloquer les appels suivants. */
@@ -183,7 +288,9 @@ export class SncfSession {
 
   /** POST JSON vers l'API interne ; renvoie la réponse décodée. */
   async post(path: string, body: unknown, proxy?: Proxy): Promise<any> {
-    for (let attempt = 0; ; attempt++) {
+    let captchas = 0;
+    let retries = 0;
+    for (;;) {
       const { page, response, loadedAt } = await this.start(path, body, proxy);
       const { status, text } = await response;
       if (status === 200) {
@@ -191,12 +298,19 @@ export class SncfSession {
         return JSON.parse(text);
       }
       if (status === 403 && text.includes("captcha-delivery")) {
+        if (this.loadedAt !== loadedAt) {
+          // Une autre requête a déjà résolu le CAPTCHA et rechargé la page.
+          if (retries++ < 3) continue;
+          throw new Error("SNCF Connect demande encore un CAPTCHA.");
+        }
         this.blocked = true;
-        await page.bringToFront();
-        throw new CaptchaRequired();
+        this.headers = undefined;
+        if (captchas++ >= 2) throw new Error("SNCF Connect demande encore un CAPTCHA après résolution.");
+        await this.solveCaptcha(page, text);
+        continue;
       }
       // Session expirée ou clé renouvelée : un rechargement, une fois, même pour plusieurs requêtes.
-      if ((status === 401 || status === 403) && attempt === 0) {
+      if ((status === 401 || status === 403) && retries++ === 0) {
         if (this.loadedAt === loadedAt) this.loadedAt = 0;
         this.blocked = false;
         continue;

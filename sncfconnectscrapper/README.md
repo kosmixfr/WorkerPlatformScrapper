@@ -55,12 +55,15 @@ docker build -t sncf-connect-worker:latest sncfconnectscrapper
 Sur la plateforme : créer une instance avec cette image, régler `timeoutMs` sur
 `60000`, puis la démarrer. Avec le build de la plateforme (`POST /v1/builds`),
 passer `"context": "sncfconnectscrapper"`. Aucune clé ni aucun compte SNCF ne
-sont nécessaires.
+sont nécessaires. Pour laisser CapSolver résoudre les CAPTCHA DataDome, fournir
+`CAPSOLVER_API_KEY` dans l'environnement d'exécution de l'instance : la clé est
+lue au moment où un challenge survient, jamais intégrée à l'image.
 
 Essai sans la plateforme :
 
 ```bash
-docker run --rm --shm-size=256m sncf-connect-worker:latest \
+docker run --rm --shm-size=256m -e CAPSOLVER_API_KEY="$CAPSOLVER_API_KEY" \
+  sncf-connect-worker:latest \
   sh start.sh bun run src/smoke.ts Paris Lyon 2027-01-16   # ou 2027-01 pour un mois
 ```
 
@@ -68,12 +71,17 @@ Vérification des types : `bun install && bun run check`.
 
 ## Limites
 
-- **CAPTCHA et blocage** : SNCF Connect est protégé par DataDome. Le worker ne le
-  contourne ni ne le résout : il renvoie un lien noVNC pour le faire à la main.
-  Des recherches espacées depuis une connexion résidentielle passent, mais
-  plusieurs dizaines d'ouvertures de navigateur en quelques minutes ont fini par
-  provoquer un refus (403). Évitez les redémarrages en boucle ; un proxy de centre
-  de données risque d'être bloqué.
+- **CAPTCHA et blocage** : SNCF Connect est protégé par DataDome. Lorsqu'un
+  challenge apparaît, le worker appelle l'API CapSolver (`DatadomeSliderTask`)
+  avec l'URL du challenge, le user-agent du navigateur et son proxy, puis
+  réinjecte le cookie `datadome` et recharge la page. CapSolver exige un proxy
+  (`useHostProxy` activé et proxy d'instance disponible) ; sans clé ou sans proxy,
+  le worker retombe sur une résolution à la main (lien noVNC dans l'erreur, ou
+  `open_desktop`). Un proxy de centre de données ou une IP bloquée (`t=bv` dans
+  l'URL du challenge) ne peut pas être résolu : changez de proxy. Des recherches
+  espacées depuis une connexion résidentielle passent, mais plusieurs dizaines
+  d'ouvertures de navigateur en quelques minutes ont fini par provoquer un refus
+  (403). Évitez les redémarrages en boucle.
 - **Page figée** : lors d'essais de réouvertures répétées, la page s'est parfois
   figée, cause non établie. Le worker abandonne alors l'appel (25 s au plus) et
   repart d'un navigateur neuf au suivant.
