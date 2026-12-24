@@ -27,7 +27,25 @@ export type Route = { origin: Place; destination: Place; passengers: Passenger[]
 const fold = (text: string) =>
   text.normalize("NFD").replace(/\p{Diacritic}/gu, "").replace(/[-\s]+/g, " ").trim().toLowerCase();
 
+const PLACES_LIFETIME_MS = 24 * 60 * 60_000;
+const PLACES_MAX = 500;
+/** Propositions déjà obtenues, par texte cherché : les gares ne changent pas d'une recherche à l'autre. */
+const knownPlaces = new Map<string, { places: Place[]; expiresAt: number }>();
+
 export async function searchPlaces(session: SncfSession, query: string, proxy?: Proxy): Promise<Place[]> {
+  const key = query.trim().toLowerCase();
+  const known = knownPlaces.get(key);
+  if (known && known.expiresAt > Date.now()) return known.places;
+  const places = await fetchPlaces(session, query, proxy);
+  // Une réponse vide peut être passagère : elle n'est pas gardée.
+  if (places.length) {
+    if (knownPlaces.size >= PLACES_MAX) knownPlaces.delete(knownPlaces.keys().next().value!);
+    knownPlaces.set(key, { places, expiresAt: Date.now() + PLACES_LIFETIME_MS });
+  }
+  return places;
+}
+
+async function fetchPlaces(session: SncfSession, query: string, proxy?: Proxy): Promise<Place[]> {
   const body = { searchTerm: query, resultTypes: ["PLACE"] };
   const response = await session.post("/bff/api/v2/autocomplete", body, proxy);
   return (response.places ?? [])

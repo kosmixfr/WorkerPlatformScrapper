@@ -104,10 +104,15 @@ export async function solveDataDome(task: DataDomeTask): Promise<string> {
   throw new Error("CapSolver n'a pas résolu le challenge DataDome à temps.");
 }
 
-/** Extrait `nom=valeur` d'un en-tête `Set-Cookie` (ou d'une valeur seule). */
+/**
+ * Extrait `nom=valeur` d'un cookie renvoyé par CapSolver. Selon les tâches, la
+ * solution contient `datadome=valeur; Max-Age=...` ou directement
+ * `valeur; Max-Age=...` : dans ce dernier cas, les attributs ne font pas partie
+ * de la valeur.
+ */
 export function parseDataDomeCookie(raw: string): { name: string; value: string } {
   const first = raw.split(";")[0].trim();
   const equals = first.indexOf("=");
-  if (equals <= 0) return { name: "datadome", value: raw.trim() };
-  return { name: first.slice(0, equals).trim(), value: first.slice(equals + 1).trim() };
+  if (equals > 0) return { name: first.slice(0, equals).trim(), value: first.slice(equals + 1).trim() };
+  return { name: "datadome", value: first };
 }

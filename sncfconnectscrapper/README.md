@@ -12,6 +12,11 @@ et fuseau `Europe/Paris`. WebRTC est bloqué lorsqu'un proxy est utilisé ; le
 géo-IP automatique du paquet est désactivé pour figer l'identité française sans
 requête supplémentaire via le proxy.
 
+L'extension uBlock Origin, jointe par défaut à Camoucat, est exclue : le temps de
+charger ses filtres, elle retenait toutes les requêtes de la page à chaque
+lancement (application prête en 6 s ou plus, contre 1 s environ sans elle). Les
+traceurs du site se chargent donc comme dans un navigateur ordinaire.
+
 ## Fonctions
 
 | Fonction | Rôle |
@@ -29,6 +34,7 @@ requête supplémentaire via le proxy.
 
 - `origin` / `destination` : ville ou gare en toutes lettres. La réponse indique le
   lieu retenu ; en cas de doute, utiliser le libellé exact de `search_stations`.
+  Les lieux trouvés sont gardés 24 h en mémoire, sans nouvelle requête.
 - `time` / `returnTime` (`HH:MM`, heure de Paris) : départ au plus tôt.
 - `maxResults` (1-60, défaut 15) par sens, `directOnly`, `useHostProxy`, `video`.
 - `passengers` (1-9) : `young` (4-29 ans), `adult` (30-59 ans), `senior` (60 ans et plus) ;
