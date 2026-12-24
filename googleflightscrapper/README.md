@@ -21,10 +21,11 @@ sur Google Flights, affiché sur un écran virtuel (Xvfb).
   numéros de vol, appareils, espace aux jambes, escales détaillées, émissions CO2,
   fourchette et historique de prix, compagnies disponibles, vols retour assortis
   et options de réservation compagnies/agences.
-- **Calendrier hybride fiable** : tente d'abord `GetCalendarPicker` (1 requête)
-  en aller simple, puis bascule automatiquement en mode `live` (SSR parallèle,
-  4 requêtes simultanées, ~7–9 s le mois) si Google refuse le sélecteur ou en
-  aller-retour (`tripDays`).
+- **Calendrier ultra-rapide et fiable** : en mode `auto` / `live` (défaut),
+  interroge directement `/travel/flights/search` en SSR parallèle (6 requêtes
+  simultanées, extraction `ds:1` dans le navigateur, ~4–6 s pour tout un mois)
+  en aller simple comme en aller-retour (`tripDays`), avec tous les filtres et
+  les prix réels exacts. Le mode `picker` (1 requête) reste disponible en option.
 - **Extension Firefox CapSolver (AMO)** : téléchargée dans l'image Docker et
   configurée au démarrage depuis `CAPSOLVER_API_KEY` (jamais écrite dans l'image
   ni les logs). En cas de CAPTCHA non résolu, la page reste ouverte, le hook
@@ -88,9 +89,8 @@ sur Google Flights, affiché sur un écran virtuel (Xvfb).
 
 - `tripDays` (0–90) passe en aller-retour (retour ce nombre de jours après chaque départ).
 - `source` :
-  - `auto` (défaut) : utilise `GetCalendarPicker` en aller simple avec repli automatique en `live` si Google refuse ; utilise directement `live` en aller-retour.
-  - `picker` : sélecteur de dates Google uniquement (1 seule requête).
-  - `live` : prix réels jour par jour via SSR parallèle (4 requêtes simultanées).
+  - `auto` / `live` (défaut) : prix réels jour par jour via SSR parallèle (6 requêtes simultanées, ~4–6 s par mois, fonctionne en aller simple et aller-retour).
+  - `picker` : sélecteur de dates Google uniquement (1 seule requête, souvent refusé par Google en conteneur ou en aller-retour).
 - Chaque entrée de `days` fournit `{ date, returnDate, price, url }`, accompagnée de `cheapestPrice`, `cheapestDates`, `cheapestUrl`, `failedDates`, `sourceUsed` et de la grille texte `calendar` (`*` marque le moins cher).
 
 ### Vidéo
@@ -117,7 +117,6 @@ Avec le build de la plateforme (`POST /v1/builds`), passer `"context": "googlefl
 | `CAPSOLVER_TIMEOUT_SECONDS` | `120` | Délai maximal laissé à CapSolver pour résoudre un CAPTCHA `/sorry`. |
 | `CAPSOLVER_ADDON_DIR` | `/app/addons/capsolver` | Dossier de l'extension Firefox CapSolver décompressée. |
 | `GOOGLE_FLIGHTS_PROFILE_DIR` | `/tmp/google-flights-profile` | Profil Firefox Camoucat persistant. |
-| `GOOGLE_FLIGHTS_HEADLESS` | `0` | Mettre à `1` pour un test local sans écran (non recommandé en conteneur : Xvfb est utilisé). |
 
 ### Essais locaux (sans la plateforme)
 

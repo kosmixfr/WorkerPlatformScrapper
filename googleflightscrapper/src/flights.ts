@@ -295,10 +295,9 @@ async function executeShopping(
     parsed = pageRun.value;
     video = pageRun.video;
   } else {
-    const response = await session.fetchHtml(searchPath(params), options.proxy);
-    const ds1 = response.status < 400 ? extractDs1(response.html) : null;
-    if (ds1) {
-      parsed = parseShoppingPayloads([ds1], currency);
+    const response = await session.fetchDs1(searchPath(params), options.proxy);
+    if (response.status < 400 && response.ds1) {
+      parsed = parseShoppingPayloads([response.ds1], currency);
     } else {
       // Repli transparent vers le navigateur réel si Google n'a pas inclus `ds:1` dans le SSR.
       const fallback = await fetchShoppingViaPage(session, url, currency, options.proxy, false);

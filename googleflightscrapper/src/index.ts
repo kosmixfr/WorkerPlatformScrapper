@@ -537,7 +537,7 @@ worker.expose({
     source: z
       .enum(["auto", "picker", "live"] as [CalendarSource, ...CalendarSource[]])
       .default("auto")
-      .describe("auto (picker rapide avec repli live), picker (1 requête), ou live (prix réels jour par jour)."),
+      .describe("auto / live (SSR parallèle fiable, ~4-6 s, prix réels), ou picker (sélecteur Google, 1 requête)."),
     video: z.boolean().default(false).describe("Joindre une vidéo (WebM) du calendrier ou du meilleur jour."),
   }),
   output: z.object({

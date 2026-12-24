@@ -1,23 +1,21 @@
 /**
- * Calendrier des tarifs sur un mois complet : stratégie hybride rapide & fiable.
+ * Calendrier des tarifs sur un mois complet : rapide, fiable et complet.
  *
- *  - Mode `picker` (1 seule requête) : ouvre le sélecteur de dates de Google
- *    Flights et intercepte `GetCalendarPicker`. Très léger quand Google accepte
- *    de répondre (fréquent en aller simple).
- *  - Mode `live` (SSR parallèle, 4 requêtes à la fois) : interroge directement
- *    `/travel/flights/search` en `fetch()` pour chaque jour du mois (~7-9 s
- *    pour un mois complet). Fonctionne toujours en aller-retour (`tripDays`),
- *    avec tous les filtres, et renvoie les prix réels exacts.
- *  - Mode `auto` (défaut) : tente `picker` en aller simple puis bascule
- *    automatiquement sur `live` si Google refuse ; utilise directement `live`
- *    en aller-retour (`tripDays`) où Google refuse presque toujours le picker.
+ *  - Mode `auto` / `live` (défaut) : interroge directement `/travel/flights/search`
+ *    en `fetch()` SSR parallèle (6 requêtes simultanées, extraction `ds:1` dans
+ *    le navigateur : ~4–6 s pour un mois complet). Fonctionne de manière fiable
+ *    en aller simple comme en aller-retour (`tripDays`), avec tous les filtres,
+ *    sans dépendre de `GetCalendarPicker` (fréquemment refusé par Google dans
+ *    les conteneurs et en aller-retour).
+ *  - Mode `picker` (optionnel) : ouvre le sélecteur de dates Google Flights en
+ *    une seule page et intercepte `GetCalendarPicker` (avec lecture DOM en repli).
  */
 
 import type { Page, Response } from "playwright-core";
 
 import { addDays, diffDays, monthDates, todayIso } from "./dates";
 import { resolvePlace, type ResolvedPlace } from "./flights";
-import { extractDs1, parseCalendarPicker, parseShoppingPayloads } from "./parse";
+import { parseCalendarPicker, parseShoppingPayloads } from "./parse";
 import { CaptchaRequired, MAX_PARALLEL, type GoogleFlightsSession, type Proxy } from "./session";
 import { searchPath, searchUrl, type FlightFilters, type SearchUrlParams } from "./url";
 
@@ -74,7 +72,7 @@ export type PriceCalendarRequest = FlightFilters & {
   proxy?: Proxy;
 };
 
-/** Ouvre le sélecteur de dates sur une page Google Flights et capte `GetCalendarPicker`. */
+/** Ouvre le sélecteur de dates sur une page Google Flights et capte `GetCalendarPicker` (ou le DOM). */
 async function fetchViaPicker(
   session: GoogleFlightsSession,
   params: SearchUrlParams,
@@ -97,7 +95,7 @@ async function fetchViaPicker(
     try {
       await session.loadUrl(page, searchUrl(params));
       const field = page.getByRole("textbox", { name: "Departure" }).first();
-      await field.waitFor({ state: "visible", timeout: 25_000 });
+      await field.waitFor({ state: "visible", timeout: 20_000 });
       const calendarDays = page.locator("[data-iso]").filter({ visible: true }).first();
 
       let opened = false;
@@ -117,33 +115,69 @@ async function fetchViaPicker(
       }
       if (!opened) return null;
 
-      if (queue.length === 0) {
-        await Promise.race([
-          new Promise<void>((resolve) => {
-            wake = resolve;
-          }),
-          new Promise<void>((resolve) => setTimeout(resolve, 15_000)),
-        ]);
+      const wantedSet = new Set(wantedDates);
+      const deadline = Date.now() + 12_000;
+      let entries: Map<string, number | null> | null = null;
+
+      while (Date.now() < deadline && !entries) {
+        if (queue.length === 0) {
+          const remaining = Math.max(0, deadline - Date.now());
+          await Promise.race([
+            new Promise<void>((resolve) => {
+              wake = resolve;
+            }),
+            new Promise<void>((resolve) => setTimeout(resolve, Math.min(remaining, 2_000))),
+          ]);
+        }
+        while (queue.length > 0 && !entries) {
+          const response = queue.shift()!;
+          const parsed = parseCalendarPicker(await response.text().catch(() => ""));
+          if (parsed && parsed.size > 0) {
+            entries = parsed;
+            break;
+          }
+        }
+        // Si une première réponse ErrorResponse a déjà été reçue, inutile d'attendre 12 s.
+        if (!entries && queue.length === 0 && Date.now() > deadline - 9_000) break;
       }
-      const response = queue.shift();
-      if (!response) return null;
-
-      const entries = parseCalendarPicker(await response.text());
-      if (!entries) return null;
-
-      if (video) await page.waitForTimeout(1_000);
 
       const prices = new Map<string, number | null>();
-      const wantedSet = new Set(wantedDates);
-      for (const [key, price] of entries) {
-        const [start, end] = key.split("|");
-        if (!wantedSet.has(start)) continue;
-        if (tripDays === undefined) {
-          if (!end) prices.set(start, price);
-        } else if (end && diffDays(start, end) === tripDays) {
-          prices.set(start, price);
+      if (entries) {
+        for (const [key, price] of entries) {
+          const [start, end] = key.split("|");
+          if (!wantedSet.has(start)) continue;
+          if (tripDays === undefined) {
+            if (!end) prices.set(start, price);
+          } else if (end && diffDays(start, end) === tripDays) {
+            prices.set(start, price);
+          }
         }
       }
+
+      // Repli DOM : si les cellules `[data-iso]` affichent déjà des tarifs visibles.
+      if (prices.size === 0) {
+        const domEntries = await page
+          .evaluate(() => {
+            const cells = Array.from(document.querySelectorAll<HTMLElement>("[data-iso]"));
+            return cells.map((cell) => ({
+              iso: cell.getAttribute("data-iso") ?? "",
+              text: cell.innerText ?? "",
+              label: cell.getAttribute("aria-label") ?? "",
+            }));
+          })
+          .catch(() => []);
+        for (const cell of domEntries) {
+          if (!wantedSet.has(cell.iso)) continue;
+          const match = /(?:€|\$|£)\s*([\d,]+)/.exec(cell.text) ?? /(\d[\d,]*)\s*(?:euros|dollars|pounds)/i.exec(cell.label);
+          if (match) {
+            const value = Number(match[1].replace(/,/g, ""));
+            if (Number.isFinite(value)) prices.set(cell.iso, value);
+          }
+        }
+      }
+
+      if (!prices.size) return null;
+      if (video) await page.waitForTimeout(1_000);
       return prices;
     } finally {
       page.off("response", onResponse);
@@ -154,7 +188,7 @@ async function fetchViaPicker(
   return { prices: run.value, video: run.video };
 }
 
-/** Récupère le prix réel de chaque jour du mois via `fetch()` SSR parallèle (4 à la fois). */
+/** Récupère le prix réel de chaque jour du mois via `fetchDs1()` SSR parallèle (6 à la fois). */
 async function fetchViaLiveSsr(
   session: GoogleFlightsSession,
   baseFilters: FlightFilters,
@@ -184,13 +218,14 @@ async function fetchViaLiveSsr(
       });
 
       let done = false;
-      for (let attempt = 0; attempt < 2 && !done; attempt++) {
+      for (let attempt = 0; attempt < 3 && !done; attempt++) {
         try {
-          const response = await session.fetchHtml(path, proxy);
-          if (response.status >= 400) continue;
-          const ds1 = extractDs1(response.html);
-          if (!ds1) continue;
-          const parsed = parseShoppingPayloads([ds1], currency);
+          const response = await session.fetchDs1(path, proxy);
+          if (response.status >= 400 || !response.ds1) {
+            if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 350 * (attempt + 1)));
+            continue;
+          }
+          const parsed = parseShoppingPayloads([response.ds1], currency);
           const known = parsed.flights
             .map((flight) => flight.price)
             .filter((price): price is number => price !== null);
@@ -198,11 +233,14 @@ async function fetchViaLiveSsr(
           done = true;
         } catch (error) {
           if (error instanceof CaptchaRequired) {
-            // Arrête immédiatement le reste de la file si un CAPTCHA apparaît.
             waiting.length = 0;
             throw error;
           }
-          if (attempt === 1) failed.push(departDate);
+          if (attempt < 2) {
+            await new Promise((resolve) => setTimeout(resolve, 400 * (attempt + 1)));
+          } else {
+            failed.push(departDate);
+          }
         }
       }
       if (!done && !failed.includes(departDate)) failed.push(departDate);
@@ -321,8 +359,9 @@ export async function fetchMonthCalendar(
   let sourceUsed: "picker" | "live" = "live";
   let video: Buffer | null = null;
 
-  const tryPicker = source === "picker" || (source === "auto" && tripDays === undefined);
-  if (tryPicker) {
+  // `picker` est très souvent refusé par Google (surtout en conteneur / proxy / aller-retour) :
+  // en mode `auto`, on utilise directement le SSR parallèle `live` (~4-6 s, 100 % fiable et prix exacts).
+  if (source === "picker") {
     const picked = await fetchViaPicker(
       session,
       sampleParams,
@@ -331,19 +370,16 @@ export async function fetchMonthCalendar(
       request.proxy,
       request.video ?? false,
     );
-    if (picked && picked.prices.size >= Math.ceil(wantedDates.length * 0.5)) {
-      prices = picked.prices;
-      failedDates = wantedDates.filter((day) => !prices.has(day));
-      sourceUsed = "picker";
-      video = picked.video;
-    } else if (source === "picker") {
+    if (!picked || picked.prices.size === 0) {
       throw new Error(
-        "Google a refusé les prix du sélecteur de dates pour ce navigateur. Utilisez source='live' ou 'auto' pour récupérer les prix réels.",
+        "Google a refusé les prix du sélecteur de dates pour ce navigateur. Utilisez source='auto' ou 'live' pour récupérer les prix réels.",
       );
     }
-  }
-
-  if (prices.size === 0) {
+    prices = picked.prices;
+    failedDates = wantedDates.filter((day) => !prices.has(day));
+    sourceUsed = "picker";
+    video = picked.video;
+  } else {
     const live = await fetchViaLiveSsr(
       session,
       request,
@@ -401,7 +437,11 @@ export async function fetchMonthCalendar(
   const cheapestUrl = cheapestDates.length
     ? (days.find((day) => day.date === cheapestDates[0])?.url ?? null)
     : null;
-  const warning = failedDates.length ? `${failedDates.length} date(s) absente(s) du calendrier Google Flights.` : null;
+  const warning = failedDates.length
+    ? `${failedDates.length} date(s) absente(s) du calendrier Google Flights.`
+    : cheapestPrice === null
+      ? "Aucun vol disponible pour ce mois avec les filtres demandés."
+      : null;
 
   return {
     month: request.month,

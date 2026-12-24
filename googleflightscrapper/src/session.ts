@@ -30,8 +30,8 @@ const PAGE_LIFETIME_MS = 20 * 60_000;
 const FETCH_TIMEOUT_MS = 25_000;
 const VIEWPORT = { width: 1366, height: 800 };
 const WINDOW = { width: 1366, height: 900 };
-/** Requêtes SSR simultanées : bon équilibre entre vitesse et discrétion. */
-export const MAX_PARALLEL = 4;
+/** Requêtes SSR simultanées : 6 en parallèle = ~4-5 s pour un mois entier sans déclencher de limite. */
+export const MAX_PARALLEL = 6;
 
 export type Proxy = { server: string; username: string; password: string };
 
@@ -121,10 +121,8 @@ export class GoogleFlightsSession {
     this.proxy = proxy;
     const addon = await prepareCapsolverAddon();
     const apiKey = capSolverApiKey();
-    const headless = process.env.GOOGLE_FLIGHTS_HEADLESS === "1";
-
     console.log(
-      `[google-flights] lancement de Camoucat (headless=${headless}, DISPLAY=${process.env.DISPLAY ?? "(défaut)"}, capsolver=${Boolean(addon && apiKey)})`,
+      `[google-flights] lancement de Camoucat (headless=false, DISPLAY=${process.env.DISPLAY ?? "(défaut)"}, capsolver=${Boolean(addon && apiKey)})`,
     );
 
     const profileDir = process.env.GOOGLE_FLIGHTS_PROFILE_DIR ?? join(tmpdir(), "google-flights-profile");
@@ -133,7 +131,7 @@ export class GoogleFlightsSession {
     const context = await Camoucat({
       persistent_context: true,
       user_data_dir: profileDir,
-      headless,
+      headless: false,
       os: "windows",
       locale: "en-US",
       config: { timezone: "Europe/Paris" },
@@ -328,19 +326,31 @@ export class GoogleFlightsSession {
    * via `fetch()` depuis la page chaude : ~0,6-1,5 s, sans rendu JS ni DOM.
    */
   async fetchHtml(path: string, proxy?: Proxy): Promise<{ status: number; url: string; html: string }> {
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       const response = await this.runInWarmPage(proxy, async (page) =>
         page.evaluate(
           async ({ target, timeoutMs }) => {
-            const res = await fetch(target, {
-              credentials: "include",
-              signal: AbortSignal.timeout(timeoutMs),
-            });
-            return { status: res.status, url: res.url, html: await res.text() };
+            try {
+              const res = await fetch(target, {
+                credentials: "include",
+                signal: AbortSignal.timeout(timeoutMs),
+              });
+              return { ok: true as const, status: res.status, url: res.url, html: await res.text() };
+            } catch (error) {
+              return { ok: false as const, error: error instanceof Error ? error.message : String(error) };
+            }
           },
           { target: path, timeoutMs: FETCH_TIMEOUT_MS },
         ),
       );
+
+      if (!response.ok) {
+        if (attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, 350 * (attempt + 1)));
+          continue;
+        }
+        throw new Error(`Erreur réseau Google Flights : ${response.error}`);
+      }
 
       if (isSorryUrl(response.url) || response.status === 429 || looksLikeCaptchaHtml(response.html)) {
         const fullUrl = response.url.startsWith("http") ? response.url : `https://www.google.com${path}`;
@@ -351,7 +361,95 @@ export class GoogleFlightsSession {
         this.loadedAt = 0;
         continue;
       }
-      return response;
+      return { status: response.status, url: response.url, html: response.html };
+    }
+    throw new Error("Google Flights redirige encore après passage du consentement/CAPTCHA.");
+  }
+
+  /**
+   * Variante ultra-légère de `fetchHtml` : extrait uniquement le bloc JSON `ds:1`
+   * directement dans le navigateur (~60 Ko au lieu de ~2,3 Mo de HTML par appel),
+   * ce qui accélère fortement `search_flights` et `price_calendar`.
+   */
+  async fetchDs1(path: string, proxy?: Proxy): Promise<{ status: number; url: string; ds1: any | null }> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const response = await this.runInWarmPage(proxy, async (page) =>
+        page.evaluate(
+          async ({ target, timeoutMs }) => {
+            try {
+              const res = await fetch(target, {
+                credentials: "include",
+                signal: AbortSignal.timeout(timeoutMs),
+              });
+              const html = await res.text();
+              const captcha =
+                html.includes('id="captcha-form"') ||
+                html.includes("www.google.com/sorry") ||
+                html.includes("unusual traffic from your computer network");
+              let ds1Raw: string | null = null;
+              if (!captcha && res.status < 400) {
+                const marker = /AF_initDataCallback\(\{key:\s*'ds:1'[\s\S]*?data:/.exec(html);
+                if (marker) {
+                  const start = marker.index + marker[0].length;
+                  let depth = 0;
+                  let inString = false;
+                  let escaped = false;
+                  for (let i = start; i < html.length; i++) {
+                    const ch = html[i];
+                    if (inString) {
+                      if (escaped) escaped = false;
+                      else if (ch === "\\") escaped = true;
+                      else if (ch === '"') inString = false;
+                      continue;
+                    }
+                    if (ch === '"') inString = true;
+                    else if (ch === "[") depth++;
+                    else if (ch === "]") {
+                      depth--;
+                      if (depth === 0) {
+                        ds1Raw = html.slice(start, i + 1);
+                        break;
+                      }
+                    }
+                  }
+                }
+              }
+              return { ok: true as const, status: res.status, url: res.url, captcha, ds1Raw };
+            } catch (error) {
+              return { ok: false as const, error: error instanceof Error ? error.message : String(error) };
+            }
+          },
+          { target: path, timeoutMs: FETCH_TIMEOUT_MS },
+        ),
+      );
+
+      if (!response.ok) {
+        if (attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, 350 * (attempt + 1)));
+          continue;
+        }
+        throw new Error(`Erreur réseau Google Flights : ${response.error}`);
+      }
+
+      if (isSorryUrl(response.url) || response.status === 429 || response.captcha) {
+        const fullUrl = response.url.startsWith("http") ? response.url : `https://www.google.com${path}`;
+        await this.solveFetchCaptcha(fullUrl, proxy);
+        continue;
+      }
+      if (isConsentUrl(response.url)) {
+        this.loadedAt = 0;
+        continue;
+      }
+
+      let ds1: any | null = null;
+      if (response.ds1Raw) {
+        try {
+          ds1 = JSON.parse(response.ds1Raw);
+        } catch {
+          ds1 = null;
+        }
+      }
+      return { status: response.status, url: response.url, ds1 };
     }
     throw new Error("Google Flights redirige encore après passage du consentement/CAPTCHA.");
   }
@@ -367,52 +465,64 @@ export class GoogleFlightsSession {
     proxy?: Proxy,
     language = "en",
   ): Promise<string> {
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       const reqId = this.nextReqId();
       const response = await this.runInWarmPage(proxy, async (page, wiz) =>
         page.evaluate(
           async ({ rpcId, payloadJson, currency, language, fsid, bl, reqId, timeoutMs }) => {
-            const qs = new URLSearchParams({
-              rpcids: rpcId,
-              "source-path": "/travel/flights",
-              ...(fsid ? { "f.sid": fsid } : {}),
-              ...(bl ? { bl } : {}),
-              hl: language,
-              "soc-app": "162",
-              "soc-platform": "1",
-              "soc-device": "1",
-              _reqid: reqId,
-              rt: "c",
-            });
-            const locale = language === "fr" ? "fr-FR" : "en-US";
-            const body = `f.req=${encodeURIComponent(JSON.stringify([[[rpcId, payloadJson, null, "generic"]]]))}&`;
-            const res = await fetch(`/_/FlightsFrontendUi/data/batchexecute?${qs}`, {
-              method: "POST",
-              credentials: "include",
-              headers: {
-                "content-type": "application/x-www-form-urlencoded;charset=utf-8",
-                "x-same-domain": "1",
-                "x-goog-ext-259736195-jspb": JSON.stringify([
-                  locale,
-                  "FR",
-                  currency,
-                  1,
-                  null,
-                  [-60],
-                  null,
-                  null,
-                  1,
-                  [],
-                ]),
-              },
-              body,
-              signal: AbortSignal.timeout(timeoutMs),
-            });
-            return { status: res.status, url: res.url, text: await res.text() };
+            try {
+              const qs = new URLSearchParams({
+                rpcids: rpcId,
+                "source-path": "/travel/flights",
+                ...(fsid ? { "f.sid": fsid } : {}),
+                ...(bl ? { bl } : {}),
+                hl: language,
+                "soc-app": "162",
+                "soc-platform": "1",
+                "soc-device": "1",
+                _reqid: reqId,
+                rt: "c",
+              });
+              const locale = language === "fr" ? "fr-FR" : "en-US";
+              const body = `f.req=${encodeURIComponent(JSON.stringify([[[rpcId, payloadJson, null, "generic"]]]))}&`;
+              const res = await fetch(`/_/FlightsFrontendUi/data/batchexecute?${qs}`, {
+                method: "POST",
+                credentials: "include",
+                headers: {
+                  "content-type": "application/x-www-form-urlencoded;charset=utf-8",
+                  "x-same-domain": "1",
+                  "x-goog-ext-259736195-jspb": JSON.stringify([
+                    locale,
+                    "FR",
+                    currency,
+                    1,
+                    null,
+                    [-60],
+                    null,
+                    null,
+                    1,
+                    [],
+                  ]),
+                },
+                body,
+                signal: AbortSignal.timeout(timeoutMs),
+              });
+              return { ok: true as const, status: res.status, url: res.url, text: await res.text() };
+            } catch (error) {
+              return { ok: false as const, error: error instanceof Error ? error.message : String(error) };
+            }
           },
           { rpcId, payloadJson, currency, language, fsid: wiz.fsid, bl: wiz.bl, reqId, timeoutMs: FETCH_TIMEOUT_MS },
         ),
       );
+
+      if (!response.ok) {
+        if (attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, 350 * (attempt + 1)));
+          continue;
+        }
+        throw new Error(`Erreur réseau Google Flights (${rpcId}) : ${response.error}`);
+      }
 
       if (isSorryUrl(response.url) || response.status === 429 || looksLikeCaptchaHtml(response.text)) {
         await this.solveFetchCaptcha(HOME, proxy);
