@@ -9,10 +9,12 @@
  *
  * L'extension Firefox CapSolver est installée dans le navigateur et configurée
  * avec `CAPSOLVER_API_KEY`. Les challenges DataDome rencontrés par le worker sont
- * résolus par l'API CapSolver (`DatadomeSliderTask`), dont le cookie `datadome`
- * est réinjecté dans le navigateur. Sans clé, sans proxy ou en cas d'échec, le
- * blocage est signalé et la page reste ouverte pour une résolution à la main via
- * noVNC (`src/captcha.ts`).
+ * résolus dans le navigateur lui-même (`src/datadome-browser.ts`) : même IP,
+ * même empreinte, mêmes cookies. L'API CapSolver (`DatadomeSliderTask`) ne sert
+ * que de repli lorsqu'un proxy public dédié est fourni (`CAPSOLVER_PROXY`), car
+ * la chaîne de proxys interne de la plateforme n'est pas joignable depuis ses
+ * serveurs. En cas d'échec, le blocage est signalé et la page reste ouverte pour
+ * une résolution à la main via noVNC (`src/captcha.ts`).
  */
 
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -22,8 +24,16 @@ import { Camoucat } from "camoucat";
 import type { BrowserContext, Page, Response } from "playwright-core";
 
 import { prepareCapsolverAddon } from "./capsolver-addon";
-import { capSolverApiKey, capSolverProxy, parseDataDomeCookie, solveDataDome } from "./capsolver";
+import {
+  capSolverApiKey,
+  capSolverExternalProxy,
+  capSolverProxy,
+  isPublicProxy,
+  parseDataDomeCookie,
+  solveDataDome,
+} from "./capsolver";
 import { extractChallengeUrl, isBannedChallenge, isChallengeUrl, isDataDomeChallenge } from "./datadome";
+import { solveDataDomeInBrowser } from "./datadome-browser";
 
 const HOME = "https://www.sncf-connect.com/";
 const PAGE_LIFETIME_MS = 15 * 60_000;
@@ -50,6 +60,9 @@ export class CaptchaRequired extends Error {
     this.visibleInPage = visibleInPage;
   }
 }
+
+/** Signal interne : DataDome bloque directement l'IP sans challenge à résoudre. */
+class HardBlockError extends Error {}
 
 function isCaptchaUrl(url: string): boolean {
   try {
@@ -202,6 +215,39 @@ export class SncfSession {
     return task;
   }
 
+  /** Injecte le cookie `datadome` résolu sur tout `.sncf-connect.com` et force un rechargement. */
+  private async applySolvedCookie(cookie: string): Promise<void> {
+    const { name, value } = parseDataDomeCookie(cookie);
+    if (!value) throw new Error("cookie DataDome vide.");
+    if (!this.context) throw new Error("Navigateur fermé pendant la résolution du CAPTCHA.");
+    // Un ancien cookie DataDome invalide ne doit pas rester en parallèle du nouveau.
+    await this.context.clearCookies({ name }).catch(() => {});
+    // Le cookie doit couvrir `.sncf-connect.com` : un cookie limité à l'hôte
+    // `www` (pourtant renvoyé par `url`) laisse DataDome redemander un challenge.
+    await this.context.addCookies([
+      { name, value, domain: ".sncf-connect.com", path: "/", secure: true, sameSite: "Lax" },
+    ]);
+    // Laisse le temps au navigateur et à DataDome d'enregistrer le cookie résolu.
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    if (process.env.SNCF_DEBUG) {
+      const cookies = (await this.context.cookies(HOME)).filter((item) => item.name === "datadome");
+      console.log(
+        "[sncf-debug] solved",
+        "rawLen",
+        cookie.length,
+        "parsed",
+        name,
+        value.length,
+        "cookies",
+        cookies.map((item) => `${item.domain}|${item.value.length}|${item.value === value}`).join(","),
+      );
+    }
+    this.blocked = false;
+    this.loadedAt = 0;
+    this.headers = undefined;
+    this.seenCaptchaUrl = undefined;
+  }
+
   private async runSolver(page: Page, text?: string, knownUrl?: string): Promise<void> {
     const apiKey = capSolverApiKey();
     const proxy = this.proxy;
@@ -212,61 +258,110 @@ export class SncfSession {
       const visible = hasCaptchaFrame(page) || isChallengeUrl(page.url());
       throw new CaptchaRequired(reason, visible);
     };
-    if (!apiKey) return fail("clé CAPSOLVER_API_KEY absente");
-    if (!proxy) return fail("aucun proxy (CapSolver exige le proxy du navigateur)");
     try {
       const captchaUrl = knownUrl ?? (await this.findCaptchaUrl(page, text));
       if (!captchaUrl) return fail("URL du challenge DataDome introuvable");
       if (/[?&]t=bv(?:&|$)/.test(captchaUrl) || (text && isBannedChallenge(text))) {
         return fail("adresse IP bloquée par DataDome (t=bv), changez de proxy");
       }
-      const userAgent = await page.evaluate(() => navigator.userAgent);
-      const content = await page.content().catch(() => "");
-      const isChallengeHtml = (source?: string) =>
-        !!source && /var\s+dd\s*=\s*\{|captcha-delivery\.com\/(?:interstitial|captcha)\//.test(source);
-      const html = [text, content].find(isChallengeHtml);
-      const cookie = await solveDataDome({
-        apiKey,
-        captchaUrl,
-        websiteURL: HOME,
-        userAgent,
-        proxy: capSolverProxy(proxy),
-        html,
-      });
-      const { name, value } = parseDataDomeCookie(cookie);
-      if (!this.context) throw new Error("Navigateur fermé pendant la résolution du CAPTCHA.");
-      // Un ancien cookie DataDome invalide ne doit pas rester en parallèle du nouveau.
-      await this.context.clearCookies({ name }).catch(() => {});
-      // Le cookie doit couvrir `.sncf-connect.com` : un cookie limité à l'hôte
-      // `www` (pourtant renvoyé par `url`) laisse DataDome redemander un challenge.
-      await this.context.addCookies([
-        { name, value, domain: ".sncf-connect.com", path: "/", secure: true, sameSite: "Lax" },
-      ]);
-      // Laisse le temps au navigateur et à DataDome d'enregistrer le cookie résolu.
-      await new Promise((resolve) => setTimeout(resolve, 1_000));
-      if (process.env.SNCF_DEBUG) {
-        const cookies = (await this.context.cookies(HOME)).filter((cookie) => cookie.name === "datadome");
-        console.log(
-          "[sncf-debug] solved",
-          captchaUrl.slice(0, 110),
-          "rawLen",
-          cookie.length,
-          "parsed",
-          name,
-          value.length,
-          "htmlLen",
-          html?.length,
-          "cookies",
-          cookies.map((item) => `${item.domain}|${item.value.length}|${item.value === value}`).join(","),
+
+      const solveViaApi = async (): Promise<string> => {
+        if (!apiKey) throw new Error("clé CAPSOLVER_API_KEY absente");
+        const external = capSolverExternalProxy();
+        if (!external && !proxy) throw new Error("aucun proxy pour CapSolver (définissez CAPSOLVER_PROXY)");
+        const taskProxy = external
+          ? capSolverProxy({ server: external, username: "", password: "" })
+          : capSolverProxy(proxy!);
+        const userAgent = await page.evaluate(() => navigator.userAgent);
+        const content = await page.content().catch(() => "");
+        const isChallengeHtml = (source?: string) =>
+          !!source && /var\s+dd\s*=\s*\{|captcha-delivery\.com\/(?:interstitial|captcha)\//.test(source);
+        const html = [text, content].find(isChallengeHtml);
+        if (process.env.SNCF_DEBUG) {
+          console.log("[sncf-debug] capsolver fallback", captchaUrl.slice(0, 110), "htmlLen", html?.length);
+        }
+        return solveDataDome({
+          apiKey: apiKey!,
+          captchaUrl,
+          websiteURL: HOME,
+          userAgent,
+          proxy: taskProxy,
+          html,
+        });
+      };
+
+      const solveViaBrowser = async (): Promise<void> => {
+        if (process.env.SNCF_CAPTCHA_BROWSER === "0") return;
+        const timeoutEnv = Number(process.env.SNCF_CAPTCHA_TIMEOUT_MS);
+        const timeoutMs = Number.isFinite(timeoutEnv) && timeoutEnv > 0 ? timeoutEnv : 75_000;
+        const result = await solveDataDomeInBrowser(page, { challengeUrl: captchaUrl, timeoutMs, attempts: 3 });
+        if (process.env.SNCF_DEBUG) {
+          console.log(
+            "[sncf-debug] datadome-browser",
+            result.status,
+            result.detail,
+            "cookieLen",
+            result.cookie?.length,
+            "setCookieLen",
+            result.setCookie?.length,
+          );
+        }
+        if (result.status === "passed") {
+          const raw = result.setCookie ?? result.cookie;
+          if (!raw) throw new Error("le solveur navigateur n'a pas récupéré de cookie DataDome.");
+          await this.applySolvedCookie(raw);
+          return;
+        }
+        if (result.status === "hard_block") {
+          throw new HardBlockError(result.detail ?? "IP bloquée sans challenge");
+        }
+        const external = capSolverExternalProxy();
+        const canFallback = !!apiKey && (!!external || (!!proxy && isPublicProxy(proxy.server)));
+        if (!canFallback) {
+          throw new Error(
+            `résolution navigateur échouée (${result.detail ?? result.status}) ; ` +
+              "repli CapSolver ignoré car la chaîne de proxys interne de la plateforme n'est pas joignable depuis ses serveurs " +
+              "(définissez CAPSOLVER_PROXY avec un proxy public identique pour activer le repli API)",
+          );
+        }
+        const cookie = await solveViaApi();
+        await this.applySolvedCookie(cookie);
+      };
+
+      const browserEnabled = process.env.SNCF_CAPTCHA_BROWSER !== "0";
+      if (browserEnabled) {
+        try {
+          await solveViaBrowser();
+          return;
+        } catch (error) {
+          if (error instanceof HardBlockError) {
+            return fail(`adresse IP bloquée par DataDome (${error.message}), changez de proxy`);
+          }
+          if (error instanceof CaptchaRequired) throw error;
+          return fail(error instanceof Error ? error.message : String(error));
+        }
+      }
+
+      // Mode API direct (SNCF_CAPTCHA_BROWSER=0) : CapSolver n'est appelable
+      // qu'avec un proxy public, sinon son serveur ne peut pas se connecter.
+      const external = capSolverExternalProxy();
+      if (!apiKey) return fail("clé CAPSOLVER_API_KEY absente");
+      if (!external && !proxy) return fail("aucun proxy (CapSolver exige un proxy public joignable)");
+      if (!external && (!proxy || !isPublicProxy(proxy.server))) {
+        return fail(
+          "proxy interne de la plateforme non joignable par CapSolver (définissez CAPSOLVER_PROXY avec un proxy public)",
         );
       }
-      this.blocked = false;
-      this.loadedAt = 0;
-      this.headers = undefined;
-      this.seenCaptchaUrl = undefined;
+      try {
+        const cookie = await solveViaApi();
+        await this.applySolvedCookie(cookie);
+      } catch (error) {
+        if (error instanceof CaptchaRequired) throw error;
+        return fail(`échec de CapSolver : ${error instanceof Error ? error.message : String(error)}`);
+      }
     } catch (error) {
       if (error instanceof CaptchaRequired) throw error;
-      return fail(`échec de CapSolver : ${error instanceof Error ? error.message : String(error)}`);
+      return fail(error instanceof Error ? error.message : String(error));
     }
   }
 

@@ -43,6 +43,39 @@ export function capSolverApiKey(): string | undefined {
   return undefined;
 }
 
+/**
+ * Proxy public dédié à CapSolver, si fourni dans l'environnement. La chaîne de
+ * proxys de la plateforme (adresse interne + jeton) n'est pas joignable depuis
+ * les serveurs CapSolver : seul un proxy public est utilisable pour la tâche.
+ */
+export function capSolverExternalProxy(): string | undefined {
+  for (const name of ["CAPSOLVER_PROXY", "CAPSOLVER_PROXY_URL", "DATADOME_PROXY", "SNCF_PROXY"]) {
+    const raw = process.env[name]?.trim();
+    if (!raw) continue;
+    const unquoted = raw.replace(/^(['"])(.*)\1$/, "$2").trim();
+    if (unquoted) return unquoted;
+  }
+  return undefined;
+}
+
+/** Vrai si l'hôte du proxy peut être joint depuis l'extérieur (pas la chaîne interne). */
+export function isPublicProxy(server: string): boolean {
+  try {
+    const url = new URL(server.includes("://") ? server : `http://${server}`);
+    const host = url.hostname.toLowerCase();
+    if (!host || host === "localhost" || host === "host" || host.endsWith(".local") || host.endsWith(".internal")) {
+      return false;
+    }
+    if (!host.includes(".") && !host.includes(":")) return false;
+    if (/^(10\.|127\.|169\.254\.|192\.168\.)/.test(host)) return false;
+    if (/^172\.(1[6-9]|2\d|3[01])\./.test(host)) return false;
+    if (host === "::1" || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80:")) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /** Convertit le proxy du navigateur au format attendu par CapSolver : `http:hôte:port:login:pass`. */
 export function capSolverProxy(proxy: SolverProxy): string {
   const url = new URL(proxy.server.includes("://") ? proxy.server : `http://${proxy.server}`);

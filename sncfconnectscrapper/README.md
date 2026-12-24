@@ -20,9 +20,25 @@ traceurs du site se chargent donc comme dans un navigateur ordinaire.
 L'extension Firefox [CapSolver](https://addons.mozilla.org/fr/firefox/addon/capsolver-captcha-solver/)
 est téléchargée à la construction de l'image et chargée dans Camoucat. Au
 lancement, sa clé API est renseignée depuis `CAPSOLVER_API_KEY` (stockage de
-l'extension), sans l'écrire dans l'image. Les challenges DataDome sont résolus
-automatiquement par l'API CapSolver (`DatadomeSliderTask`) : le cookie `datadome`
-renvoyé est réinjecté dans le navigateur puis la page est rechargée.
+l'extension), sans l'écrire dans l'image.
+
+Les challenges DataDome sont résolus **dans le navigateur lui-même**
+(`src/datadome-browser.ts`), avec la même IP, la même empreinte et les mêmes
+cookies : l'interstitial (device check) est laissé se valider seul, un slider
+simple est tiré par une trajectoire de souris humaine jusqu'à sa cible, et un
+puzzle est résolu par corrélation croisée normalisée masquée (NCC) calculée dans
+les canvas du frame. Le cookie `datadome` est capté dans la réponse JSON de
+DataDome ou dans le contexte, puis réinjecté sur `.sncf-connect.com` et la page
+est rechargée. Si aucune iframe n'est affichée (réponse API 403), l'URL du
+challenge extraite de l'objet `dd` est injectée dans la page.
+
+La plateforme expose son proxy via une chaîne interne (`host:8081` + jeton) que
+les serveurs CapSolver ne peuvent pas joindre : appeler l'API CapSolver avec ce
+proxy échoue (`ERROR_PROXY_CONNECT_REFUSED`). L'API CapSolver
+(`DatadomeSliderTask`) n'est donc utilisée qu'en repli, et uniquement si un
+proxy public lui est fourni (`CAPSOLVER_PROXY`) ; il doit avoir la même IP de
+sortie que le navigateur. Sinon, en cas d'échec du solveur navigateur, le
+blocage est signalé avec le lien noVNC.
 
 ## Fonctions
 
@@ -95,6 +111,18 @@ Variables d'environnement d'exécution de l'instance :
 - `CAPSOLVER_FF_VERSION` (facultative, défaut `155`) : version Firefox annoncée
   par Camoucat lorsque CapSolver est configuré, pour correspondre aux user-agents
   acceptés par son API DataDome.
+- `CAPSOLVER_PROXY` (facultative, alias `CAPSOLVER_PROXY_URL`, `DATADOME_PROXY`,
+  `SNCF_PROXY`) : URL d'un proxy **public** (ex. `http://user:pass@hote:port`)
+  fourni à l'API CapSolver pour le repli `DatadomeSliderTask`. La chaîne de
+  proxys interne de la plateforme n'est pas joignable depuis CapSolver. Pour que
+  le cookie renvoyé soit accepté, ce proxy doit sortir par la même IP que le
+  navigateur (proxy amont de la chaîne interne). Sans lui, seul le solveur
+  navigateur est utilisé.
+- `SNCF_CAPTCHA_BROWSER` (facultative) : `0` désactive le solveur DataDome dans
+  le navigateur et force l'API CapSolver (qui exige alors `CAPSOLVER_PROXY` ou
+  un proxy public d'instance).
+- `SNCF_CAPTCHA_TIMEOUT_MS` (facultative, défaut `75000`) : délai maximal du
+  solveur DataDome navigateur.
 - `CAPSOLVER_ADDON_DIR` (facultative) : dossier de l'extension CapSolver extraite
   (défaut `addons/capsolver`, téléchargé dans l'image Docker).
 - `SNCF_PROFILE_DIR` (facultative, défaut `/tmp/sncf-profile`) : profil Firefox
@@ -124,11 +152,14 @@ Vérification des types : `bun install && bun run check`.
   appel peut réessayer si le réseau est disponible.
 - **CAPTCHA et blocage** : SNCF Connect est protégé par DataDome. Lorsqu'un
   challenge ou un blocage DataDome est rencontré, le worker l'extrait (iframe,
-  URL ou objet `dd`) et appelle l'API CapSolver (`DatadomeSliderTask`) avec
-  l'URL du challenge, le user-agent du navigateur et son proxy, puis réinjecte
-  le cookie `datadome` et recharge la page. CapSolver exige un proxy
-  (`useHostProxy` activé et proxy d'instance disponible) ; sans clé, sans proxy,
-  avec une IP bloquée (`t=bv`) ou en cas d'échec, il ouvre le bureau noVNC,
+  URL ou objet `dd`) puis le résout dans le navigateur (`src/datadome-browser.ts`) :
+  validation de l'interstitial, glissement humain du slider, puzzle par NCC dans
+  les canvas, injection d'une iframe si la réponse 403 n'en affiche pas. Il
+  réinjecte ensuite le cookie `datadome` et recharge la page. En cas d'échec,
+  le repli API CapSolver n'est tenté que si `CAPSOLVER_PROXY` (proxy public
+  identique) est fourni ; l'appeler avec la chaîne de proxys interne de la
+  plateforme échoue. Avec une IP bloquée (`t=bv` ou page « restricted »), sans
+  clé, sans repli utilisable ou en cas d'échec, il ouvre le bureau noVNC,
   appelle le hook `solveCaptcha` (`src/captcha.ts`, à remplir pour envoyer une
   notification sur votre téléphone), puis renvoie une erreur avec le lien noVNC
   (ou `open_desktop`), en distinguant le cas où le challenge est affiché dans
@@ -139,7 +170,8 @@ Vérification des types : `bun install && bun run check`.
 - **Extension CapSolver** : la version Firefox publiée sur AMO est installée et
   configurée avec la clé API. Elle ne traite pas elle-même les challenges
   DataDome (fonction absente de cette version de l'extension) : c'est le worker
-  qui appelle l'API CapSolver pour les résoudre.
+  qui pilote le solveur navigateur ou, en repli avec proxy public, l'API
+  CapSolver.
 - **Page figée** : lors d'essais de réouvertures répétées, la page s'est parfois
   figée, cause non établie. Le worker abandonne alors l'appel (25 s au plus) et
   repart d'un navigateur neuf au suivant.

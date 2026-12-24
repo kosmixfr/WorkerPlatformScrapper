@@ -83,7 +83,9 @@ export function buildChallengeUrl(text: string, referer: string, fallbackCookie?
   const s = field(source, "s");
   const e = field(source, "e");
   const b = field(source, "b");
-  const t = field(source, "t") || "fe";
+  const t = field(source, "t");
+  const rt = field(source, "rt");
+  const slider = rt === "c" || t === "fe" || (!rt && !!e) || /c\.js/i.test(text);
   const cpMatch = source.match(/["']cp["']\s*:\s*\{([^}]*)\}/);
   let cp = "";
   if (cpMatch) {
@@ -91,14 +93,17 @@ export function buildChallengeUrl(text: string, referer: string, fallbackCookie?
     const value = field(cpMatch[1], "value");
     if (name && value) cp = `&${encodeURIComponent(name)}=${encodeURIComponent(value)}`;
   }
-  let url = `https://${host}/interstitial/?initialCid=${encodeURIComponent(cid)}`;
+  let url = `https://${host}${slider ? "/captcha/" : "/interstitial/"}?initialCid=${encodeURIComponent(cid)}`;
   url += `&hash=${encodeURIComponent(hash)}`;
   url += `&cid=${encodeURIComponent(cookie)}`;
-  url += `&t=${encodeURIComponent(t)}`;
+  if (slider) url += `&t=${encodeURIComponent(t || "fe")}`;
   url += `&referer=${encodeURIComponent(referer)}`;
   if (s) url += `&s=${s}`;
-  if (e) url += `&e=${e}`;
-  if (b) url += `&b=${b}`;
+  if (slider) {
+    if (e) url += `&e=${e}`;
+  } else if (b) {
+    url += `&b=${b}`;
+  }
   url += "&dm=cd";
   return `${url}${cp}`;
 }
