@@ -1,8 +1,9 @@
 /**
  * Résolution des challenges DataDome par l'API CapSolver (`DatadomeSliderTask`).
  *
- * La clé est lue à l'exécution dans `CAPSOLVER_API_KEY`. La tâche exige le même
- * proxy et le même user-agent que le navigateur qui envoie ensuite le cookie.
+ * La clé est lue à l'exécution dans `CAPSOLVER_API_KEY` (ou un alias courant).
+ * La tâche exige le même proxy et le même user-agent que le navigateur qui
+ * envoie ensuite le cookie `datadome`.
  */
 
 const API = "https://api.capsolver.com";
@@ -23,12 +24,24 @@ type CapSolverResponse = {
 export type DataDomeTask = {
   apiKey: string;
   captchaUrl: string;
+  websiteURL?: string;
   userAgent: string;
   proxy: string;
   html?: string;
 };
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Clé API CapSolver fournie par les variables d'environnement du conteneur. */
+export function capSolverApiKey(): string | undefined {
+  for (const name of ["CAPSOLVER_API_KEY", "CAPSOLVER_KEY", "CAPSOLVER_CLIENT_KEY", "CAPSOLVER_APIKEY"]) {
+    const raw = process.env[name]?.trim();
+    if (!raw) continue;
+    const unquoted = raw.replace(/^(['"])(.*)\1$/, "$2").trim();
+    if (unquoted) return unquoted;
+  }
+  return undefined;
+}
 
 /** Convertit le proxy du navigateur au format attendu par CapSolver : `http:hôte:port:login:pass`. */
 export function capSolverProxy(proxy: SolverProxy): string {
@@ -83,6 +96,7 @@ export async function solveDataDome(task: DataDomeTask): Promise<string> {
       captchaUrl: fields.captchaUrl,
       userAgent: fields.userAgent,
       proxy: fields.proxy,
+      ...(fields.websiteURL ? { websiteURL: fields.websiteURL } : {}),
       ...(fields.html ? { html: fields.html } : {}),
     },
   });

@@ -42,7 +42,7 @@ function normalise(text: string): string {
 }
 
 function extractDdObject(text: string): string | undefined {
-  const object = text.match(/(?:var|let|const)\s+dd\s*=\s*(\{[\s\S]*?\})\s*;?\s*<\/script>/i);
+  const object = text.match(/(?:(?:var|let|const)\s+|window\.)?dd\s*=\s*(\{[\s\S]*?\})\s*;?\s*<\/script>/i);
   if (object) return object[1];
   // Certaines pages injectent l'objet sans balise </script> adjacente.
   if (/["']cid["']\s*:/.test(text) && /["']hsh["']\s*:/.test(text)) {
@@ -61,6 +61,12 @@ function field(source: string, name: string): string | undefined {
   return numeric?.[1];
 }
 
+/** Vrai si l'objet `dd` indique une IP directement bannie (`t: "bv"`). */
+export function isBannedChallenge(text: string): boolean {
+  const source = extractDdObject(normalise(text));
+  return source !== undefined && field(source, "t") === "bv";
+}
+
 /**
  * Construit l'URL que `i.js` met dans l'iframe du challenge à partir de l'objet
  * `dd` présent dans la réponse 403. `referer` est l'URL de la page protégée.
@@ -77,6 +83,7 @@ export function buildChallengeUrl(text: string, referer: string, fallbackCookie?
   const s = field(source, "s");
   const e = field(source, "e");
   const b = field(source, "b");
+  const t = field(source, "t") || "fe";
   const cpMatch = source.match(/["']cp["']\s*:\s*\{([^}]*)\}/);
   let cp = "";
   if (cpMatch) {
@@ -87,6 +94,7 @@ export function buildChallengeUrl(text: string, referer: string, fallbackCookie?
   let url = `https://${host}/interstitial/?initialCid=${encodeURIComponent(cid)}`;
   url += `&hash=${encodeURIComponent(hash)}`;
   url += `&cid=${encodeURIComponent(cookie)}`;
+  url += `&t=${encodeURIComponent(t)}`;
   url += `&referer=${encodeURIComponent(referer)}`;
   if (s) url += `&s=${s}`;
   if (e) url += `&e=${e}`;

@@ -2,6 +2,7 @@
 
 import { WarmContainer, z, type PlatformContext } from "@warm-scraper/container-sdk";
 
+import { solveCaptcha } from "./captcha";
 import { addDays, isDate, parisToday } from "./dates";
 import { searchLink } from "./links";
 import { CaptchaRequired, SncfSession, type Proxy } from "./session";
@@ -142,17 +143,31 @@ async function storeVideo(video: Buffer, platform: PlatformContext): Promise<str
   return null;
 }
 
-/** Ajoute au message de CAPTCHA le lien pour le résoudre à la main. */
+/** Ouvre le bureau noVNC, appelle `solveCaptcha`, puis renvoie l'erreur avec le lien. */
 async function withCaptchaLink<T>(platform: PlatformContext, task: () => Promise<T>): Promise<T> {
   try {
     return await task();
   } catch (error) {
     if (!(error instanceof CaptchaRequired)) throw error;
-    const link = await platform.desktop.open({ display: DISPLAY }).then(
-      (desktop) => desktop.url,
-      () => "(ouvrez le bureau de l'instance depuis le dashboard)",
+    const desktop = await platform.desktop.open({ display: DISPLAY }).catch(() => null);
+    try {
+      await solveCaptcha({
+        desktopUrl: desktop?.url ?? null,
+        expiresIn: desktop?.expiresIn ?? null,
+        visibleInPage: error.visibleInPage,
+        message: error.message,
+      });
+    } catch (notifyError) {
+      console.warn(
+        `[sncf-connect] échec de solveCaptcha : ${notifyError instanceof Error ? notifyError.message : notifyError}`,
+      );
+    }
+    const link = desktop?.url ?? "(ouvrez le bureau de l'instance depuis le dashboard)";
+    throw new Error(
+      error.visibleInPage
+        ? `${error.message} Résolvez-la ici : ${link} puis relancez.`
+        : `${error.message} Bureau noVNC : ${link}.`,
     );
-    throw new Error(`${error.message} Résolvez-la ici : ${link} puis relancez.`);
   }
 }
 

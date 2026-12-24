@@ -5,10 +5,14 @@
  * polices, WebGL, fuseau, langue) sans surcharge CDP. Les appels à l'API interne
  * du site partent de la page elle-même : ils portent ses cookies, sa clé
  * publique `x-bff-key` (relevée au chargement, jamais écrite dans le code) et
- * passent par la protection DataDome comme ceux du site. Un CAPTCHA DataDome est
- * résolu par CapSolver (`CAPSOLVER_API_KEY`), dont le cookie est réinjecté dans
- * le navigateur ; sans clé ou sans proxy, la page reste ouverte pour une
- * résolution à la main via noVNC.
+ * passent par la protection DataDome comme ceux du site.
+ *
+ * L'extension Firefox CapSolver est installée dans le navigateur et configurée
+ * avec `CAPSOLVER_API_KEY`. Les challenges DataDome rencontrés par le worker sont
+ * résolus par l'API CapSolver (`DatadomeSliderTask`), dont le cookie `datadome`
+ * est réinjecté dans le navigateur. Sans clé, sans proxy ou en cas d'échec, le
+ * blocage est signalé et la page reste ouverte pour une résolution à la main via
+ * noVNC (`src/captcha.ts`).
  */
 
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -17,8 +21,9 @@ import { join } from "node:path";
 import { Camoucat } from "camoucat";
 import type { BrowserContext, Page, Response } from "playwright-core";
 
-import { capSolverProxy, parseDataDomeCookie, solveDataDome } from "./capsolver";
-import { extractChallengeUrl, isChallengeUrl, isDataDomeChallenge } from "./datadome";
+import { prepareCapsolverAddon } from "./capsolver-addon";
+import { capSolverApiKey, capSolverProxy, parseDataDomeCookie, solveDataDome } from "./capsolver";
+import { extractChallengeUrl, isBannedChallenge, isChallengeUrl, isDataDomeChallenge } from "./datadome";
 
 const HOME = "https://www.sncf-connect.com/";
 const PAGE_LIFETIME_MS = 15 * 60_000;
@@ -29,17 +34,34 @@ const WINDOW = { width: 1366, height: 900 };
 /** Requêtes simultanées : au-delà, le risque de CAPTCHA augmente pour un gain faible. */
 export const MAX_PARALLEL = 3;
 const HEADERS = ["x-bff-key", "x-client-channel", "x-client-app-id", "x-api-env", "x-market-locale"];
+const CAPTCHA_HOST_SUFFIXES = ["captcha-delivery.com", "datado.me"];
 
 export type Proxy = { server: string; username: string; password: string };
 
 export class CaptchaRequired extends Error {
-  constructor(reason?: string) {
+  readonly visibleInPage: boolean;
+
+  constructor(reason?: string, visibleInPage = true) {
     super(
       reason
         ? `SNCF Connect demande une vérification (CAPTCHA DataDome) : ${reason}.`
         : "SNCF Connect demande une vérification (CAPTCHA DataDome).",
     );
+    this.visibleInPage = visibleInPage;
   }
+}
+
+function isCaptchaUrl(url: string): boolean {
+  try {
+    const hostname = new URL(url).hostname.toLowerCase();
+    return CAPTCHA_HOST_SUFFIXES.some((suffix) => hostname === suffix || hostname.endsWith(`.${suffix}`));
+  } catch {
+    return false;
+  }
+}
+
+function hasCaptchaFrame(page: Page): boolean {
+  return page.frames().some((frame) => isCaptchaUrl(frame.url()));
 }
 
 export class SncfSession {
@@ -87,6 +109,8 @@ export class SncfSession {
     await this.close();
     this.proxy = proxy;
     this.blocked = false;
+    const addon = await prepareCapsolverAddon();
+    const apiKey = capSolverApiKey();
     // Camoucat fournit son propre Firefox furtif (téléchargé et mis en cache dans
     // ~/.cache/camoucat) : empreinte cohérente annonçant Windows depuis Linux,
     // sans surcharge CDP détectable. Le fuseau et la langue sont fixés sur la
@@ -104,6 +128,10 @@ export class SncfSession {
       // uBlock Origin, joint par défaut, retient toutes les requêtes de la page
       // pendant 5 s ou plus à chaque lancement, le temps de charger ses filtres.
       exclude_addons: ["UBO"],
+      ...(addon ? { addons: [addon] } : {}),
+      // CapSolver n'accepte que certains user-agents Firefox pour DataDome
+      // (Firefox 155 dans sa documentation) : on aligne la version annoncée.
+      ...(apiKey ? { ff_version: process.env.CAPSOLVER_FF_VERSION ?? "155" } : {}),
       ...(proxy ? { proxy, block_webrtc: true } : {}),
       // Configuration volontairement figée sur la France, indépendamment du proxy.
       i_know_what_im_doing: true,
@@ -175,20 +203,21 @@ export class SncfSession {
   }
 
   private async runSolver(page: Page, text?: string, knownUrl?: string): Promise<void> {
-    const apiKey = process.env.CAPSOLVER_API_KEY?.trim();
+    const apiKey = capSolverApiKey();
     const proxy = this.proxy;
     const fail = async (reason: string): Promise<never> => {
       this.blocked = true;
       this.headers = undefined;
       await page.bringToFront().catch(() => {});
-      throw new CaptchaRequired(reason);
+      const visible = hasCaptchaFrame(page) || isChallengeUrl(page.url());
+      throw new CaptchaRequired(reason, visible);
     };
     if (!apiKey) return fail("clé CAPSOLVER_API_KEY absente");
     if (!proxy) return fail("aucun proxy (CapSolver exige le proxy du navigateur)");
     try {
       const captchaUrl = knownUrl ?? (await this.findCaptchaUrl(page, text));
       if (!captchaUrl) return fail("URL du challenge DataDome introuvable");
-      if (/[?&]t=bv(?:&|$)/.test(captchaUrl)) {
+      if (/[?&]t=bv(?:&|$)/.test(captchaUrl) || (text && isBannedChallenge(text))) {
         return fail("adresse IP bloquée par DataDome (t=bv), changez de proxy");
       }
       const userAgent = await page.evaluate(() => navigator.userAgent);
@@ -199,6 +228,7 @@ export class SncfSession {
       const cookie = await solveDataDome({
         apiKey,
         captchaUrl,
+        websiteURL: HOME,
         userAgent,
         proxy: capSolverProxy(proxy),
         html,
@@ -290,9 +320,15 @@ export class SncfSession {
   private async load(proxy?: Proxy): Promise<Page> {
     if (!this.context || this.broken || JSON.stringify(proxy) !== JSON.stringify(this.proxy)) await this.launch(proxy);
     if (this.captchaSolving) await this.captchaSolving;
-    // Après un CAPTCHA, on ne recharge pas : la personne est peut-être en train de le résoudre.
-    const fresh = this.blocked || Date.now() - this.loadedAt < PAGE_LIFETIME_MS;
-    if (this.page && !this.page.isClosed() && this.headers && fresh) return this.page;
+    if (this.page && !this.page.isClosed()) {
+      // CAPTCHA affiché et pas encore résolu : on laisse la page en place.
+      if (this.blocked && hasCaptchaFrame(this.page)) {
+        throw new CaptchaRequired();
+      }
+      // Après un CAPTCHA résolu à la main, on ne recharge pas immédiatement.
+      const fresh = this.blocked || Date.now() - this.loadedAt < PAGE_LIFETIME_MS;
+      if (this.headers && fresh) return this.page;
+    }
     await this.idle();
 
     if (!this.page || this.page.isClosed()) {
@@ -308,22 +344,18 @@ export class SncfSession {
       });
     }
     const page = this.page;
-    // CAPTCHA affiché dès l'accueil et pas encore résolu : on laisse la page en place.
-    if (this.blocked && page.frames().some((frame) => isChallengeUrl(frame.url()))) {
-      throw new CaptchaRequired();
-    }
     for (let solved = 0; ; solved++) {
       this.headers = undefined;
       this.seenCaptchaUrl = undefined;
       const ready = page
         .waitForRequest((request) => request.url().includes("/bff/api/") && "x-bff-key" in request.headers(), {
-          timeout: 25_000,
+          timeout: 20_000,
         })
         .then(() => true, () => false);
       let response: Response | null = null;
       let failure: unknown;
       try {
-        response = await page.goto(HOME, { waitUntil: "domcontentloaded", timeout: 15_000 });
+        response = await page.goto(HOME, { waitUntil: "domcontentloaded", timeout: 20_000 });
       } catch (error) {
         // i.js (captcha-delivery.com) peut retarder DOMContentLoaded : le contenu est inspecté plus bas.
         failure = error;
@@ -456,7 +488,9 @@ export class SncfSession {
         }
         this.blocked = true;
         this.headers = undefined;
-        if (captchas++ >= 2) throw new Error("SNCF Connect demande encore un CAPTCHA après résolution.");
+        if (captchas++ >= 2) {
+          throw new CaptchaRequired("DataDome demande encore un CAPTCHA après résolution.", hasCaptchaFrame(page));
+        }
         await this.solveCaptcha(page, text);
         continue;
       }

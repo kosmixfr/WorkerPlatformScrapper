@@ -17,6 +17,13 @@ charger ses filtres, elle retenait toutes les requêtes de la page à chaque
 lancement (application prête en 6 s ou plus, contre 1 s environ sans elle). Les
 traceurs du site se chargent donc comme dans un navigateur ordinaire.
 
+L'extension Firefox [CapSolver](https://addons.mozilla.org/fr/firefox/addon/capsolver-captcha-solver/)
+est téléchargée à la construction de l'image et chargée dans Camoucat. Au
+lancement, sa clé API est renseignée depuis `CAPSOLVER_API_KEY` (stockage de
+l'extension), sans l'écrire dans l'image. Les challenges DataDome sont résolus
+automatiquement par l'API CapSolver (`DatadomeSliderTask`) : le cookie `datadome`
+renvoyé est réinjecté dans le navigateur puis la page est rechargée.
+
 ## Fonctions
 
 | Fonction | Rôle |
@@ -82,8 +89,14 @@ passer `"context": "sncfconnectscrapper"`. Aucun compte SNCF n'est nécessaire.
 
 Variables d'environnement d'exécution de l'instance :
 
-- `CAPSOLVER_API_KEY` (facultative) : pour laisser CapSolver résoudre les CAPTCHA
-  DataDome.
+- `CAPSOLVER_API_KEY` : clé API CapSolver (alias acceptés : `CAPSOLVER_KEY`,
+  `CAPSOLVER_CLIENT_KEY`, `CAPSOLVER_APIKEY`). Sert à la fois à configurer
+  l'extension Firefox et à résoudre les challenges DataDome.
+- `CAPSOLVER_FF_VERSION` (facultative, défaut `155`) : version Firefox annoncée
+  par Camoucat lorsque CapSolver est configuré, pour correspondre aux user-agents
+  acceptés par son API DataDome.
+- `CAPSOLVER_ADDON_DIR` (facultative) : dossier de l'extension CapSolver extraite
+  (défaut `addons/capsolver`, téléchargé dans l'image Docker).
 - `SNCF_PROFILE_DIR` (facultative, défaut `/tmp/sncf-profile`) : profil Firefox
   persistant de Camoucat.
 
@@ -110,16 +123,23 @@ Vérification des types : `bun install && bun run check`.
   accès réseau au démarrage, le préchargement de `start.sh` échoue mais le premier
   appel peut réessayer si le réseau est disponible.
 - **CAPTCHA et blocage** : SNCF Connect est protégé par DataDome. Lorsqu'un
-  challenge apparaît, le worker appelle l'API CapSolver (`DatadomeSliderTask`)
-  avec l'URL du challenge, le user-agent du navigateur et son proxy, puis
-  réinjecte le cookie `datadome` et recharge la page. CapSolver exige un proxy
-  (`useHostProxy` activé et proxy d'instance disponible) ; sans clé ou sans proxy,
-  le worker retombe sur une résolution à la main (lien noVNC dans l'erreur, ou
-  `open_desktop`). Un proxy de centre de données ou une IP bloquée (`t=bv` dans
-  l'URL du challenge) ne peut pas être résolu : changez de proxy. Des recherches
-  espacées depuis une connexion résidentielle passent, mais plusieurs dizaines
-  d'ouvertures de navigateur en quelques minutes ont fini par provoquer un refus
-  (403). Évitez les redémarrages en boucle.
+  challenge ou un blocage DataDome est rencontré, le worker l'extrait (iframe,
+  URL ou objet `dd`) et appelle l'API CapSolver (`DatadomeSliderTask`) avec
+  l'URL du challenge, le user-agent du navigateur et son proxy, puis réinjecte
+  le cookie `datadome` et recharge la page. CapSolver exige un proxy
+  (`useHostProxy` activé et proxy d'instance disponible) ; sans clé, sans proxy,
+  avec une IP bloquée (`t=bv`) ou en cas d'échec, il ouvre le bureau noVNC,
+  appelle le hook `solveCaptcha` (`src/captcha.ts`, à remplir pour envoyer une
+  notification sur votre téléphone), puis renvoie une erreur avec le lien noVNC
+  (ou `open_desktop`), en distinguant le cas où le challenge est affiché dans
+  l'onglet de celui où l'appel API a été bloqué sans affichage dans la page. Des
+  recherches espacées depuis une connexion résidentielle passent, mais plusieurs
+  dizaines d'ouvertures de navigateur en quelques minutes ont fini par provoquer
+  un refus (403). Évitez les redémarrages en boucle.
+- **Extension CapSolver** : la version Firefox publiée sur AMO est installée et
+  configurée avec la clé API. Elle ne traite pas elle-même les challenges
+  DataDome (fonction absente de cette version de l'extension) : c'est le worker
+  qui appelle l'API CapSolver pour les résoudre.
 - **Page figée** : lors d'essais de réouvertures répétées, la page s'est parfois
   figée, cause non établie. Le worker abandonne alors l'appel (25 s au plus) et
   repart d'un navigateur neuf au suivant.
