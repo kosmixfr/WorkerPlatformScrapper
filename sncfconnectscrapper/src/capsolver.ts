@@ -35,7 +35,9 @@ export function capSolverProxy(proxy: SolverProxy): string {
   const url = new URL(proxy.server.includes("://") ? proxy.server : `http://${proxy.server}`);
   const protocol = url.protocol.replace(":", "") || "http";
   const port = url.port || (protocol === "https" ? "443" : "80");
-  const auth = proxy.username || proxy.password ? `:${proxy.username}:${proxy.password}` : "";
+  const username = url.username ? decodeURIComponent(url.username) : proxy.username;
+  const password = url.password ? decodeURIComponent(url.password) : proxy.password;
+  const auth = username || password ? `:${username}:${password}` : "";
   return `${protocol}:${url.hostname}:${port}${auth}`;
 }
 

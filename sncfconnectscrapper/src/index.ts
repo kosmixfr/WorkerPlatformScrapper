@@ -104,10 +104,20 @@ const dayPrice = z.object({
   url: link("Lien vers les trains de ce jour."),
 });
 
+/** Sépare d'éventuels identifiants intégrés dans l'URL du proxy (`http://user:pass@hôte:port`). */
+function normalizeProxy(server: string, fallbackUsername: string): Proxy {
+  const url = new URL(server.includes("://") ? server : `http://${server}`);
+  return {
+    server: `${url.protocol}//${url.host}`,
+    username: url.username ? decodeURIComponent(url.username) : fallbackUsername,
+    password: url.password ? decodeURIComponent(url.password) : "",
+  };
+}
+
 async function hostProxy(enabled: boolean, platform: PlatformContext): Promise<Proxy | undefined> {
   if (!enabled) return undefined;
   const proxy = await platform.proxy.get();
-  return proxy.url ? { server: proxy.url, username: proxy.token ?? "", password: "" } : undefined;
+  return proxy.url ? normalizeProxy(proxy.url, proxy.token ?? "") : undefined;
 }
 
 async function storeVideo(video: Buffer, platform: PlatformContext): Promise<string | null> {
