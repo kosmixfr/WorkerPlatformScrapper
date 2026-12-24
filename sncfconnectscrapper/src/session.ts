@@ -18,14 +18,19 @@ import { capSolverProxy, parseDataDomeCookie, solveDataDome } from "./capsolver"
 
 const HOME = "https://www.sncf-connect.com/";
 const PAGE_LIFETIME_MS = 15 * 60_000;
-/** Taille de la page, et donc de la vidéo enregistrée. */
+/** Taille de la vidéo enregistrée (la fenêtre, elle, n'est pas bridée : voir `launch`). */
 const VIEWPORT = { width: 1366, height: 800 };
+/** Écran virtuel de Xvfb (voir start.sh) : la fenêtre du navigateur y tient sans émulation. */
+const WINDOW = { width: 1366, height: 900 };
 /** Requêtes simultanées : au-delà, le risque de CAPTCHA augmente pour un gain faible. */
 export const MAX_PARALLEL = 3;
 const HEADERS = ["x-bff-key", "x-client-channel", "x-client-app-id", "x-api-env", "x-market-locale"];
-/** CapSolver n'accepte que certains user-agents (Windows/macOS) ; le conteneur, lui, est sous Linux. */
-const SOLVER_USER_AGENT =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36";
+const ACCEPT_LANGUAGE = "fr-FR,fr;q=0.9,en-US;q=0.8,en;q=0.7";
+/**
+ * CapSolver n'accepte que certains user-agents (Windows/macOS). Le navigateur, lui, tourne
+ * sous Linux : on annonce Windows, mais partout à la fois (voir `spoofWindowsIdentity`).
+ */
+const WINDOWS_PLATFORM = "(Windows NT 10.0; Win64; x64)";
 
 export type Proxy = { server: string; username: string; password: string };
 
@@ -47,10 +52,53 @@ function extractCaptchaUrl(text: string): string | undefined {
   return url?.startsWith("//") ? `https:${url}` : url;
 }
 
+/**
+ * Annonce Windows depuis un Chrome Linux, avec la même valeur partout : user-agent, `navigator.platform`
+ * (`Win32`) et indices client (`sec-ch-ua-platform`). Un écart entre ces trois valeurs est un signal
+ * de détection ; un seul appel CDP les règle ensemble, sans modifier le JavaScript de la page.
+ * Renvoie le user-agent annoncé, qui doit être celui du CAPTCHA résolu par CapSolver.
+ */
+async function spoofWindowsIdentity(context: BrowserContext, page: Page): Promise<string> {
+  // La session CDP doit rester ouverte : fermée, elle annulerait la surcharge.
+  const cdp = await context.newCDPSession(page);
+  const { product, userAgent } = await cdp.send("Browser.getVersion");
+  const fullVersion = product.split("/")[1]; // ex. 156.0.8078.4, celle du navigateur réel
+  const major = fullVersion.split(".")[0];
+  const windowsUserAgent = userAgent.replace(/\([^)]*\)/, WINDOWS_PLATFORM);
+  await cdp.send("Emulation.setUserAgentOverride", {
+    userAgent: windowsUserAgent,
+    acceptLanguage: ACCEPT_LANGUAGE,
+    platform: "Win32",
+    // Indices client (navigator.userAgentData, sec-ch-ua*) : sans eux, Chrome les envoie vides.
+    userAgentMetadata: {
+      brands: [
+        { brand: "Not:A-Brand", version: "8" },
+        { brand: "Chromium", version: major },
+        { brand: "Google Chrome", version: major },
+      ],
+      fullVersionList: [
+        { brand: "Not:A-Brand", version: "8.0.0.0" },
+        { brand: "Chromium", version: fullVersion },
+        { brand: "Google Chrome", version: fullVersion },
+      ],
+      platform: "Windows",
+      platformVersion: "10.0.0",
+      architecture: "x86",
+      bitness: "64",
+      model: "",
+      mobile: false,
+      wow64: false,
+    },
+  });
+  return windowsUserAgent;
+}
+
 export class SncfSession {
   private context?: BrowserContext;
   private page?: Page;
   private proxy?: Proxy;
+  /** User-agent annoncé par la page courante. */
+  private userAgent?: string;
   private headers?: Record<string, string>;
   private loadedAt = 0;
   private blocked = false;
@@ -77,6 +125,7 @@ export class SncfSession {
     await Promise.race([closing, new Promise((resolve) => setTimeout(resolve, 5_000))]);
     this.context = undefined;
     this.page = undefined;
+    this.userAgent = undefined;
     this.headers = undefined;
     this.seenCaptchaUrl = undefined;
     this.broken = false;
@@ -94,12 +143,23 @@ export class SncfSession {
     this.blocked = false;
     const context = await chromium.launchPersistentContext(process.env.SNCF_PROFILE_DIR ?? "/tmp/sncf-profile", {
       timeout: 30_000,
+      // Google Chrome installé dans l'image, et non le Chromium de Patchright : son marque « Chromium » seul
+      // ne se voit pas chez les vrais utilisateurs, qui ont « Google Chrome » dans sec-ch-ua.
+      channel: "chrome",
       headless: false,
       locale: "fr-FR",
       timezoneId: "Europe/Paris",
-      viewport: VIEWPORT,
-      userAgent: SOLVER_USER_AGENT,
-      args: ["--disable-dev-shm-usage"],
+      // Pas de `viewport` forcé : une page dont la taille égale celle de l'écran trahit l'émulation.
+      viewport: null,
+      args: [
+        "--disable-dev-shm-usage",
+        `--window-size=${WINDOW.width},${WINDOW.height}`,
+        // Sans GPU, Chrome désactive WebGL, et son absence est un signal de bot ; SwiftShader le rétablit.
+        "--use-angle=swiftshader",
+        "--enable-unsafe-swiftshader",
+        // Évite que WebRTC révèle l'IP réelle du conteneur quand le trafic passe par un proxy.
+        ...(proxy ? ["--webrtc-ip-handling-policy=disable_non_proxied_udp"] : []),
+      ],
       ...(proxy ? { proxy } : {}),
     });
     this.context = context;
@@ -170,7 +230,7 @@ export class SncfSession {
       if (/[?&]t=bv(?:&|$)/.test(captchaUrl)) {
         return fail("adresse IP bloquée par DataDome (t=bv), changez de proxy");
       }
-      const userAgent = (await page.evaluate(() => navigator.userAgent).catch(() => "")) || SOLVER_USER_AGENT;
+      const userAgent = this.userAgent ?? (await page.evaluate(() => navigator.userAgent));
       const content = await page.content().catch(() => "");
       const html = content.includes("captcha-delivery") ? content : undefined;
       const cookie = await solveDataDome({
@@ -250,6 +310,7 @@ export class SncfSession {
 
     if (!this.page || this.page.isClosed()) {
       this.page = await this.context!.newPage();
+      this.userAgent = await spoofWindowsIdentity(this.context!, this.page);
       this.page.on("request", (request) => {
         const url = request.url();
         if (url.includes("captcha-delivery")) this.seenCaptchaUrl = url;

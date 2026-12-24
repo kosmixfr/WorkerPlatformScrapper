@@ -1,9 +1,13 @@
 # Worker SNCF Connect pour PlatformScrapper
 
 Worker **TypeScript** (Bun, [`@warm-scraper/container-sdk`](../.claude/skills/warm-worker/SKILL.md))
-qui garde un Chromium [Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright)
+qui garde un Google Chrome stable, piloté par [Patchright](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright),
 ouvert sur sncf-connect.com, affiché sur un écran virtuel (Xvfb), et interroge
 l'API interne du site depuis cette page.
+
+Empreinte du navigateur (`src/session.ts`) : vrai Chrome (et non le Chromium
+de Patchright), fenêtre non bridée, WebGL via SwiftShader, et annonce Windows
+cohérente (user-agent, `navigator.platform`, `sec-ch-ua*`) malgré un conteneur Linux.
 
 ## Fonctions
 
