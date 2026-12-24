@@ -3,7 +3,7 @@
 import { addDays, fromParis, parisDateTime, parisToday } from "./dates";
 import { searchLink } from "./links";
 import { parseBestPrices, parseLinks, parseMessages, parseTrain, type DayPrice, type SiteLink, type Train } from "./parse";
-import type { Proxy, SncfSession } from "./session";
+import { MAX_PARALLEL, type Proxy, type SncfSession } from "./session";
 
 export const PASSENGER_TYPES = {
   young: { typology: "YOUNG", displayName: "4 - 29 ans" },
@@ -146,6 +146,22 @@ export async function searchJourneys(
   };
 }
 
+/** Traite les éléments en parallèle ; à la première erreur (CAPTCHA…), n'en commence plus d'autre. */
+async function inParallel<T>(items: T[], task: (item: T) => Promise<void>): Promise<void> {
+  const waiting = [...items];
+  const run = async () => {
+    for (let item = waiting.shift(); item !== undefined; item = waiting.shift()) {
+      try {
+        await task(item);
+      } catch (error) {
+        waiting.length = 0;
+        throw error;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: MAX_PARALLEL }, run));
+}
+
 /** Prix le plus bas de chaque jour d'un mois : une recherche couvre 7 jours. */
 export async function monthPrices(
   session: SncfSession,
@@ -161,17 +177,24 @@ export async function monthPrices(
   const failedDates: string[] = [];
 
   while (true) {
-    const first = wanted.find((date) => !prices.has(date) && !failedDates.includes(date));
-    if (!first) break;
-    // Centré 3 jours plus loin, le bandeau commence à la première date manquante.
-    const centre = addDays(first, 3);
-    const departure = startInstant(centre, "00:00");
-    const result = await query(session, route, departure);
-    for (const day of parseBestPrices(result, centre)) {
-      if (wanted.includes(day.date)) prices.set(day.date, day.price);
+    // Premières dates manquantes, espacées d'au moins 7 jours pour que les bandeaux ne se recouvrent pas.
+    const firsts: string[] = [];
+    for (const date of wanted) {
+      if (prices.has(date) || failedDates.includes(date)) continue;
+      if (!firsts.length || date >= addDays(firsts.at(-1)!, 7)) firsts.push(date);
     }
-    if (!prices.has(first)) failedDates.push(first);
+    if (!firsts.length) break;
+    await inParallel(firsts, async (first) => {
+      // Centré 3 jours plus loin, le bandeau commence à la première date manquante.
+      const centre = addDays(first, 3);
+      const result = await query(session, route, startInstant(centre, "00:00"));
+      for (const day of parseBestPrices(result, centre)) {
+        if (wanted.includes(day.date)) prices.set(day.date, day.price);
+      }
+      if (!prices.has(first)) failedDates.push(first);
+    });
   }
+  failedDates.sort();
   const days = [...prices].sort().map(([date, price]) => linkDay(route)({ date, price }));
   return { days, failedDates };
 }

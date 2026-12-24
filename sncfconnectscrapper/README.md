@@ -44,7 +44,7 @@ page s'ouvre pour **un adulte sans carte**, le prix affiché peut donc différer
 SNCF Connect ne propose pas de lien vers un billet ou un train précis.
 
 `price_calendar` prend les mêmes voyageurs et `month` (`AAAA-MM`) à la place des
-dates ; un mois coûte environ 5 requêtes.
+dates ; un mois coûte environ 5 requêtes, envoyées 3 à la fois au plus.
 
 ## Construction et lancement
 
@@ -68,11 +68,15 @@ Vérification des types : `bun install && bun run check`.
 
 ## Limites
 
-- **CAPTCHA** : SNCF Connect est protégé par DataDome. Le worker ne le contourne
-  ni ne le résout : il renvoie un lien noVNC, la page reste ouverte pour une
-  résolution à la main, puis on relance l'appel. Aucun CAPTCHA n'est apparu lors
-  des essais, faits depuis une connexion résidentielle sans proxy ; un proxy de
-  centre de données risque d'en déclencher.
+- **CAPTCHA et blocage** : SNCF Connect est protégé par DataDome. Le worker ne le
+  contourne ni ne le résout : il renvoie un lien noVNC pour le faire à la main.
+  Des recherches espacées depuis une connexion résidentielle passent, mais
+  plusieurs dizaines d'ouvertures de navigateur en quelques minutes ont fini par
+  provoquer un refus (403). Évitez les redémarrages en boucle ; un proxy de centre
+  de données risque d'être bloqué.
+- **Page figée** : lors d'essais de réouvertures répétées, la page s'est parfois
+  figée, cause non établie. Le worker abandonne alors l'appel (25 s au plus) et
+  repart d'un navigateur neuf au suivant.
 - **API interne non documentée** : SNCF peut la changer sans préavis.
 - **Calendrier** : il reprend le bandeau des 7 jours du site, qui ne donne pas
   toujours de prix (aucun sur Brest → Nice lors des essais) : `price` vaut alors `null`.

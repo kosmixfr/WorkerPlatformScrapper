@@ -12,6 +12,8 @@ import { chromium, type BrowserContext, type Page } from "patchright";
 
 const HOME = "https://www.sncf-connect.com/";
 const PAGE_LIFETIME_MS = 15 * 60_000;
+/** Requêtes simultanées : au-delà, le risque de CAPTCHA augmente pour un gain faible. */
+export const MAX_PARALLEL = 3;
 const HEADERS = ["x-bff-key", "x-client-channel", "x-client-app-id", "x-api-env", "x-market-locale"];
 
 export type Proxy = { server: string; username: string; password: string };
@@ -29,9 +31,12 @@ export class SncfSession {
   private headers?: Record<string, string>;
   private loadedAt = 0;
   private blocked = false;
+  /** Une requête a échoué ou figé : le prochain appel repart d'un navigateur neuf. */
+  private broken = false;
+  private readonly running = new Set<Promise<unknown>>();
   private queue: Promise<unknown> = Promise.resolve();
 
-  /** Les appels sont mis en file : une seule page, et un rythme doux pour le site. */
+  /** Une seule page : son ouverture et le départ des requêtes se font un par un. */
   private serialize<T>(task: () => Promise<T>): Promise<T> {
     const result = this.queue.then(task, task);
     this.queue = result.catch(() => {});
@@ -39,17 +44,27 @@ export class SncfSession {
   }
 
   async close(): Promise<void> {
-    await this.context?.close().catch(() => {});
+    // Un navigateur figé peut ne jamais confirmer sa fermeture : on n'attend pas plus de 5 s.
+    const closing = this.context?.close().catch(() => {});
+    await Promise.race([closing, new Promise((resolve) => setTimeout(resolve, 5_000))]);
     this.context = undefined;
     this.page = undefined;
     this.headers = undefined;
+    this.broken = false;
+  }
+
+  /** À attendre avant de recharger ou de relancer : cela couperait les requêtes en cours. */
+  private async idle(): Promise<void> {
+    await Promise.all(this.running);
   }
 
   private async launch(proxy?: Proxy): Promise<void> {
+    await this.idle();
     await this.close();
     this.proxy = proxy;
     this.blocked = false;
-    this.context = await chromium.launchPersistentContext(process.env.SNCF_PROFILE_DIR ?? "/tmp/sncf-profile", {
+    const context = await chromium.launchPersistentContext(process.env.SNCF_PROFILE_DIR ?? "/tmp/sncf-profile", {
+      timeout: 30_000,
       headless: false,
       locale: "fr-FR",
       timezoneId: "Europe/Paris",
@@ -57,17 +72,31 @@ export class SncfSession {
       args: ["--disable-dev-shm-usage"],
       ...(proxy ? { proxy } : {}),
     });
-    this.context.on("close", () => {
+    this.context = context;
+    context.on("close", () => {
+      // La fermeture tardive d'un ancien navigateur ne doit pas effacer le nouveau.
+      if (this.context !== context) return;
       this.context = undefined;
       this.page = undefined;
     });
   }
 
+  /** Ouvre la page ; après un échec autre qu'un CAPTCHA, l'appel suivant repart d'un navigateur neuf. */
   private async open(proxy?: Proxy): Promise<Page> {
-    if (!this.context || JSON.stringify(proxy) !== JSON.stringify(this.proxy)) await this.launch(proxy);
+    try {
+      return await this.load(proxy);
+    } catch (error) {
+      if (!(error instanceof CaptchaRequired)) await this.close();
+      throw error;
+    }
+  }
+
+  private async load(proxy?: Proxy): Promise<Page> {
+    if (!this.context || this.broken || JSON.stringify(proxy) !== JSON.stringify(this.proxy)) await this.launch(proxy);
     // Après un CAPTCHA, on ne recharge pas : la personne est peut-être en train de le résoudre.
     const fresh = this.blocked || Date.now() - this.loadedAt < PAGE_LIFETIME_MS;
     if (this.page && !this.page.isClosed() && this.headers && fresh) return this.page;
+    await this.idle();
 
     if (!this.page || this.page.isClosed()) {
       this.page = await this.context!.newPage();
@@ -85,10 +114,10 @@ export class SncfSession {
     this.headers = undefined;
     const ready = this.page
       .waitForRequest((request) => request.url().includes("/bff/api/") && "x-bff-key" in request.headers(), {
-        timeout: 30_000,
+        timeout: 15_000,
       })
       .then(() => true, () => false);
-    const response = await this.page.goto(HOME, { waitUntil: "domcontentloaded", timeout: 45_000 });
+    const response = await this.page.goto(HOME, { waitUntil: "domcontentloaded", timeout: 20_000 });
     if (!(await ready) || !this.headers) {
       if (response?.status() === 403) {
         this.blocked = true;
@@ -103,60 +132,76 @@ export class SncfSession {
     return this.page;
   }
 
-  /** Une page figée ne doit pas bloquer la file : on jette le navigateur et on le signale. */
-  private async guard<T>(call: Promise<T>): Promise<T> {
+  /** Lance la requête depuis la page ; une page figée ne doit pas bloquer les appels suivants. */
+  private async send(
+    page: Page,
+    path: string,
+    headers: Record<string, string>,
+    body: unknown,
+  ): Promise<{ status: number; text: string }> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const late = new Promise<never>((_, reject) => {
       timer = setTimeout(() => reject(new Error("SNCF Connect ne répond pas : navigateur relancé, réessayez.")), 25_000);
     });
+    const call = page.evaluate(
+      async ({ path, headers, body }) => {
+        const response = await fetch(path, {
+          method: "POST",
+          headers: { accept: "application/json", "content-type": "application/json", ...headers },
+          body,
+          signal: AbortSignal.timeout(20_000),
+        });
+        return { status: response.status, text: await response.text() };
+      },
+      { path, headers, body: JSON.stringify(body) },
+      undefined,
+      false, // monde principal : la requête passe par le `fetch` de la page.
+    );
     call.catch(() => {});
     try {
       return await Promise.race([call, late]);
     } catch (error) {
-      await this.close();
+      // Seulement si la page n'a pas déjà été remplacée.
+      if (this.page === page) this.broken = true;
       throw error;
     } finally {
       clearTimeout(timer);
     }
   }
 
-  /** POST JSON vers l'API interne ; renvoie la réponse décodée. */
-  post(path: string, body: unknown, proxy?: Proxy): Promise<any> {
+  /** Attend une place et une page prête, puis lance la requête sans attendre sa réponse. */
+  private start(path: string, body: unknown, proxy?: Proxy) {
     return this.serialize(async () => {
-      for (let attempt = 0; ; attempt++) {
-        const page = await this.open(proxy);
-        const call = page.evaluate(
-          async ({ path, headers, body }) => {
-            const response = await fetch(path, {
-              method: "POST",
-              headers: { accept: "application/json", "content-type": "application/json", ...headers },
-              body,
-              signal: AbortSignal.timeout(20_000),
-            });
-            return { status: response.status, text: await response.text() };
-          },
-          { path, headers: this.headers!, body: JSON.stringify(body) },
-          undefined,
-          false, // monde principal : la requête passe par le `fetch` de la page.
-        );
-        const { status, text } = await this.guard(call);
-        if (status === 200) {
-          this.blocked = false;
-          return JSON.parse(text);
-        }
-        if (status === 403 && text.includes("captcha-delivery")) {
-          this.blocked = true;
-          await page.bringToFront();
-          throw new CaptchaRequired();
-        }
-        // Session expirée ou clé renouvelée : un rechargement, une fois.
-        if ((status === 401 || status === 403) && attempt === 0) {
-          this.loadedAt = 0;
-          this.blocked = false;
-          continue;
-        }
-        throw new Error(`SNCF Connect a répondu ${status} : ${text.slice(0, 200)}`);
-      }
+      while (this.running.size >= MAX_PARALLEL) await Promise.race(this.running);
+      const page = await this.open(proxy);
+      const response = this.send(page, path, this.headers!, body);
+      const settled: Promise<unknown> = response.then(() => {}, () => {}).then(() => this.running.delete(settled));
+      this.running.add(settled);
+      return { page, response, loadedAt: this.loadedAt };
     });
+  }
+
+  /** POST JSON vers l'API interne ; renvoie la réponse décodée. */
+  async post(path: string, body: unknown, proxy?: Proxy): Promise<any> {
+    for (let attempt = 0; ; attempt++) {
+      const { page, response, loadedAt } = await this.start(path, body, proxy);
+      const { status, text } = await response;
+      if (status === 200) {
+        this.blocked = false;
+        return JSON.parse(text);
+      }
+      if (status === 403 && text.includes("captcha-delivery")) {
+        this.blocked = true;
+        await page.bringToFront();
+        throw new CaptchaRequired();
+      }
+      // Session expirée ou clé renouvelée : un rechargement, une fois, même pour plusieurs requêtes.
+      if ((status === 401 || status === 403) && attempt === 0) {
+        if (this.loadedAt === loadedAt) this.loadedAt = 0;
+        this.blocked = false;
+        continue;
+      }
+      throw new Error(`SNCF Connect a répondu ${status} : ${text.slice(0, 200)}`);
+    }
   }
 }

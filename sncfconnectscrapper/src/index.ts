@@ -133,9 +133,13 @@ async function buildRoute(
     if (required && required !== type) throw new Error(`La carte ${card} est réservée au profil ${required}.`);
   }
   const proxy = await hostProxy(input.useHostProxy, platform);
+  const [origin, destination] = await Promise.all([
+    resolvePlace(session, input.origin, proxy),
+    resolvePlace(session, input.destination, proxy),
+  ]);
   return {
-    origin: await resolvePlace(session, input.origin, proxy),
-    destination: await resolvePlace(session, input.destination, proxy),
+    origin,
+    destination,
     passengers: input.passengers,
     directOnly: input.directOnly,
     proxy,
@@ -186,16 +190,18 @@ async function searchTrains(
   }
   return withCaptchaLink(platform, async () => {
     const trip = await buildRoute(input, platform);
-    const outbound = await searchJourneys(session, trip, input.date, input.time, input.maxResults);
-    const inbound = back
-      ? await searchJourneys(
-          session,
-          { ...trip, origin: trip.destination, destination: trip.origin },
-          back,
-          input.returnTime,
-          input.maxResults,
-        )
-      : null;
+    const [outbound, inbound] = await Promise.all([
+      searchJourneys(session, trip, input.date, input.time, input.maxResults),
+      back
+        ? searchJourneys(
+            session,
+            { ...trip, origin: trip.destination, destination: trip.origin },
+            back,
+            input.returnTime,
+            input.maxResults,
+          )
+        : null,
+    ]);
     return {
       origin: trip.origin.label,
       destination: trip.destination.label,

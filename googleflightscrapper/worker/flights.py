@@ -34,6 +34,8 @@ LOGGER = logging.getLogger("google-flights")
 RESULTS = '[aria-label*="Select flight"]'
 # Appel que la page fait à l'ouverture du sélecteur de dates.
 CALENDAR_CALL = "/GetCalendarPicker"
+# Appel qui apporte la liste des vols.
+RESULTS_CALL = "/GetShoppingResults"
 MONTHS = [
     "January", "February", "March", "April", "May", "June",
     "July", "August", "September", "October", "November", "December",
@@ -282,7 +284,7 @@ class FlightBrowser:
         if urlsplit(page.url).hostname == "consent.google.com":
             # Refus des cookies non essentiels.
             await reject.first.click()
-            await page.wait_for_url(re.compile(r"/travel/flights"), timeout=30_000)
+            await page.wait_for_url(re.compile(r"/travel/flights"), timeout=30_000, wait_until="domcontentloaded")
             await self._pass_captcha(page)
 
     async def search(
@@ -298,8 +300,12 @@ class FlightBrowser:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "search.webm" if video else None
             async with self._open_page(proxy, path) as page:
+                # Levé quand la liste des vols est entièrement reçue.
+                received = asyncio.Event()
+                for event in ("requestfinished", "requestfailed"):
+                    page.on(event, lambda r: received.set() if RESULTS_CALL in r.url else None)
                 await self._load(page, url)
-                await self._wait_for_results(page)
+                await self._wait_for_results(page, received)
                 flights = parse_results(await page.content(), params["depart_date"])
             # Le fichier n'est complet qu'une fois l'enregistrement arrêté.
             recording = path.read_bytes() if path is not None and path.is_file() else None
@@ -353,12 +359,12 @@ class FlightBrowser:
         field = page.get_by_role("textbox", name="Departure").first
         await field.wait_for(state="visible", timeout=30_000)
         days = page.locator("[data-iso]").filter(visible=True).first
-        for _attempt in range(5):
+        for _attempt in range(20):
             if not responses.empty():
                 return
             try:
-                await field.click(timeout=3_000)
-                await days.wait_for(state="visible", timeout=3_000)
+                await field.click(timeout=1_000)
+                await days.wait_for(state="visible", timeout=500)
                 return
             except PlaywrightTimeout:
                 continue
@@ -384,7 +390,7 @@ class FlightBrowser:
             ) from exc
         LOGGER.info("CAPTCHA résolu par CapSolver.")
 
-    async def _wait_for_results(self, page: Page) -> None:
+    async def _wait_for_results(self, page: Page, received: asyncio.Event) -> None:
         results = page.locator(RESULTS).first
         # Seuls les messages réellement affichés comptent : la page en garde de masqués.
         empty = page.get_by_text(re.compile(r"^\s*No (\w+ )?flights found\s*$", re.I)).filter(visible=True)
@@ -397,11 +403,17 @@ class FlightBrowser:
                 raise RuntimeError(
                     "Google Flights n'a affiché aucun résultat. Vérifiez les codes aéroport et les dates."
                 ) from None
-            # Les lignes arrivent par vagues, et l'erreur de Google parfois après coup.
-            await page.wait_for_timeout(1_500)
+            # Les lignes arrivent par vagues, et l'erreur de Google parfois après coup :
+            # on attend la fin de la réponse, puis son affichage.
+            try:
+                await asyncio.wait_for(received.wait(), 1.5)
+            except TimeoutError:
+                pass
+            await page.wait_for_timeout(200)
             if await failure.count() == 0:
                 return
             if attempt == 0:
+                received.clear()
                 await page.reload(wait_until="domcontentloaded")
                 await self._pass_captcha(page)
         raise RuntimeError("Google Flights renvoie une erreur (« Oops, something went wrong »). Réessayez plus tard.")
