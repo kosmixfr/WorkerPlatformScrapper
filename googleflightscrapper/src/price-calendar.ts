@@ -68,7 +68,7 @@ export type PriceCalendarRequest = FlightFilters & {
   origin: string;
   destination: string;
   month: string;
-  tripDays?: number;
+  tripDays?: number | null;
   source?: CalendarSource;
   video?: boolean;
   proxy?: Proxy;
@@ -305,7 +305,8 @@ export async function fetchMonthCalendar(
   ]);
 
   const source = request.source ?? "auto";
-  const firstReturn = request.tripDays !== undefined ? addDays(wantedDates[0], request.tripDays) : null;
+  const tripDays = request.tripDays ?? undefined;
+  const firstReturn = tripDays !== undefined ? addDays(wantedDates[0], tripDays) : null;
   const sampleParams: SearchUrlParams = {
     ...request,
     origin: origin.code,
@@ -320,13 +321,13 @@ export async function fetchMonthCalendar(
   let sourceUsed: "picker" | "live" = "live";
   let video: Buffer | null = null;
 
-  const tryPicker = source === "picker" || (source === "auto" && request.tripDays === undefined);
+  const tryPicker = source === "picker" || (source === "auto" && tripDays === undefined);
   if (tryPicker) {
     const picked = await fetchViaPicker(
       session,
       sampleParams,
       wantedDates,
-      request.tripDays,
+      tripDays,
       request.proxy,
       request.video ?? false,
     );
@@ -349,7 +350,7 @@ export async function fetchMonthCalendar(
       origin.code,
       destination.code,
       wantedDates,
-      request.tripDays,
+      tripDays,
       request.proxy,
     );
     prices = live.prices;
@@ -363,7 +364,7 @@ export async function fetchMonthCalendar(
       const showcaseParams: SearchUrlParams = {
         ...sampleParams,
         departDate: showcaseDate,
-        returnDate: request.tripDays !== undefined ? addDays(showcaseDate, request.tripDays) : null,
+        returnDate: tripDays !== undefined ? addDays(showcaseDate, tripDays) : null,
       };
       const film = await session.withPage(request.proxy, true, async (page) => {
         await session.loadUrl(page, searchUrl(showcaseParams));
@@ -380,7 +381,7 @@ export async function fetchMonthCalendar(
   const days: CalendarDay[] = wantedDates
     .filter((day) => prices.has(day))
     .map((day) => {
-      const returnDate = request.tripDays !== undefined ? addDays(day, request.tripDays) : null;
+      const returnDate = tripDays !== undefined ? addDays(day, tripDays) : null;
       return {
         date: day,
         returnDate,

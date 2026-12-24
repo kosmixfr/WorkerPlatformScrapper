@@ -68,77 +68,85 @@ const commonFilterFields = {
     .int()
     .min(0)
     .max(2)
-    .optional()
-    .describe("Nombre maximal d'escales par trajet (0 = direct, 1 = 1 escale max, 2 = 2 escales max)."),
+    .nullable()
+    .default(null)
+    .describe("Nombre maximal d'escales par trajet (0 = direct, 1 = 1 escale max, 2 = 2 escales max ; null = sans limite)."),
   airlines: z
     .array(airlineCode)
     .max(20)
-    .optional()
+    .default([])
     .describe("Compagnies à inclure : codes IATA (ex. AF, DL) ou alliances (ONEWORLD, SKYTEAM, STAR_ALLIANCE)."),
   excludeAirlines: z
     .array(airlineCode)
     .max(20)
-    .optional()
+    .default([])
     .describe("Compagnies à exclure : codes IATA ou alliances."),
   connectingAirports: z
     .array(airportCode)
     .max(20)
-    .optional()
+    .default([])
     .describe("Aéroports d'escale autorisés (codes IATA, ex. AMS, CDG)."),
   excludeConnectingAirports: z
     .array(airportCode)
     .max(20)
-    .optional()
+    .default([])
     .describe("Aéroports d'escale à exclure (codes IATA, ex. IST, FRA)."),
   earliestDepartureHour: z
     .number()
     .int()
     .min(0)
     .max(23)
-    .optional()
-    .describe("Heure locale de départ minimale (0-23, incluse)."),
+    .nullable()
+    .default(null)
+    .describe("Heure locale de départ minimale (0-23, incluse ; null = sans limite)."),
   latestDepartureHour: z
     .number()
     .int()
     .min(0)
     .max(23)
-    .optional()
-    .describe("Heure locale de départ maximale (0-23, incluse)."),
+    .nullable()
+    .default(null)
+    .describe("Heure locale de départ maximale (0-23, incluse ; null = sans limite)."),
   earliestArrivalHour: z
     .number()
     .int()
     .min(0)
     .max(23)
-    .optional()
-    .describe("Heure locale d'arrivée minimale (0-23, incluse)."),
+    .nullable()
+    .default(null)
+    .describe("Heure locale d'arrivée minimale (0-23, incluse ; null = sans limite)."),
   latestArrivalHour: z
     .number()
     .int()
     .min(0)
     .max(23)
-    .optional()
-    .describe("Heure locale d'arrivée maximale (0-23, incluse)."),
+    .nullable()
+    .default(null)
+    .describe("Heure locale d'arrivée maximale (0-23, incluse ; null = sans limite)."),
   maxDurationMinutes: z
     .number()
     .int()
     .min(1)
     .max(10080)
-    .optional()
-    .describe("Durée totale maximale du trajet, en minutes (ex. 720 = 12 h)."),
+    .nullable()
+    .default(null)
+    .describe("Durée totale maximale du trajet, en minutes (ex. 720 = 12 h ; null = sans limite)."),
   minLayoverMinutes: z
     .number()
     .int()
     .min(0)
     .max(10080)
-    .optional()
-    .describe("Durée minimale d'escale, en minutes."),
+    .nullable()
+    .default(null)
+    .describe("Durée minimale d'escale, en minutes (null = sans limite)."),
   maxLayoverMinutes: z
     .number()
     .int()
     .min(0)
     .max(10080)
-    .optional()
-    .describe("Durée maximale d'escale, en minutes."),
+    .nullable()
+    .default(null)
+    .describe("Durée maximale d'escale, en minutes (null = sans limite)."),
   lessEmissionsOnly: z
     .boolean()
     .default(false)
@@ -148,8 +156,9 @@ const commonFilterFields = {
     .int()
     .min(1)
     .max(100_000_000)
-    .optional()
-    .describe("Prix maximal affiché, dans la devise choisie."),
+    .nullable()
+    .default(null)
+    .describe("Prix maximal affiché, dans la devise choisie (null = sans limite)."),
   carryOnBags: z
     .number()
     .int()
@@ -292,7 +301,8 @@ const searchInputSchema = z.object({
   returnDate: z
     .string()
     .regex(/^$|^\d{4}-\d{2}-\d{2}$/)
-    .nullish()
+    .nullable()
+    .default(null)
     .describe("Date de retour, AAAA-MM-JJ. Absente, vide ou nulle : aller simple."),
   sortBy: sortByField,
   maxResults: z.number().int().min(1).max(100).default(15).describe("Nombre maximal de vols renvoyés."),
@@ -372,22 +382,22 @@ function validateFilters(input: FlightFilters): void {
     throw new Error("Il faut au moins un adulte par nourrisson sur les genoux.");
   }
   if (
-    input.earliestDepartureHour !== undefined &&
-    input.latestDepartureHour !== undefined &&
+    input.earliestDepartureHour != null &&
+    input.latestDepartureHour != null &&
     input.earliestDepartureHour > input.latestDepartureHour
   ) {
     throw new Error("earliestDepartureHour doit être inférieur ou égal à latestDepartureHour.");
   }
   if (
-    input.earliestArrivalHour !== undefined &&
-    input.latestArrivalHour !== undefined &&
+    input.earliestArrivalHour != null &&
+    input.latestArrivalHour != null &&
     input.earliestArrivalHour > input.latestArrivalHour
   ) {
     throw new Error("earliestArrivalHour doit être inférieur ou égal à latestArrivalHour.");
   }
   if (
-    input.minLayoverMinutes !== undefined &&
-    input.maxLayoverMinutes !== undefined &&
+    input.minLayoverMinutes != null &&
+    input.maxLayoverMinutes != null &&
     input.minLayoverMinutes > input.maxLayoverMinutes
   ) {
     throw new Error("minLayoverMinutes doit être inférieur ou égal à maxLayoverMinutes.");
@@ -521,8 +531,9 @@ worker.expose({
       .int()
       .min(0)
       .max(90)
-      .optional()
-      .describe("Aller-retour : nombre de jours entre l'aller et le retour. Absent : aller simple."),
+      .nullable()
+      .default(null)
+      .describe("Aller-retour : nombre de jours entre l'aller et le retour. Null ou absent : aller simple."),
     source: z
       .enum(["auto", "picker", "live"] as [CalendarSource, ...CalendarSource[]])
       .default("auto")

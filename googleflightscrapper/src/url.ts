@@ -41,20 +41,20 @@ export type FlightFilters = {
   infantsInSeat?: number;
   infantsOnLap?: number;
   cabin?: Cabin;
-  maxStops?: number;
-  airlines?: string[];
-  excludeAirlines?: string[];
-  connectingAirports?: string[];
-  excludeConnectingAirports?: string[];
-  earliestDepartureHour?: number;
-  latestDepartureHour?: number;
-  earliestArrivalHour?: number;
-  latestArrivalHour?: number;
-  maxDurationMinutes?: number;
-  minLayoverMinutes?: number;
-  maxLayoverMinutes?: number;
+  maxStops?: number | null;
+  airlines?: string[] | null;
+  excludeAirlines?: string[] | null;
+  connectingAirports?: string[] | null;
+  excludeConnectingAirports?: string[] | null;
+  earliestDepartureHour?: number | null;
+  latestDepartureHour?: number | null;
+  earliestArrivalHour?: number | null;
+  latestArrivalHour?: number | null;
+  maxDurationMinutes?: number | null;
+  minLayoverMinutes?: number | null;
+  maxLayoverMinutes?: number | null;
   lessEmissionsOnly?: boolean;
-  maxPrice?: number;
+  maxPrice?: number | null;
   carryOnBags?: number;
   checkedBags?: number;
   hideSeparateAndSelfTransfer?: boolean;
@@ -105,7 +105,7 @@ const pBytes = (field: number, value: string | Uint8Array) => {
   return concat(varint((field << 3) | 2), varint(payload.length), payload);
 };
 
-function normalizeCodes(values?: string[]): string[] {
+function normalizeCodes(values?: string[] | null): string[] {
   return (values ?? []).map((value) => value.trim().toUpperCase()).filter(Boolean);
 }
 
@@ -140,7 +140,7 @@ function encodeLeg(
   for (const seg of selected ?? []) {
     parts.push(pBytes(4, encodeSelectedSegment(seg)));
   }
-  if (filters.maxStops !== undefined) {
+  if (filters.maxStops != null) {
     parts.push(pInt(5, filters.maxStops));
   }
   for (const code of normalizeCodes(filters.airlines)) {
@@ -156,7 +156,7 @@ function encodeLeg(
     [11, filters.latestArrivalHour],
     [12, filters.maxDurationMinutes],
   ] as const) {
-    if (value !== undefined) parts.push(pInt(field, value));
+    if (value != null) parts.push(pInt(field, value));
   }
 
   parts.push(pBytes(13, encodePlace(origin)));
@@ -168,10 +168,10 @@ function encodeLeg(
   for (const code of normalizeCodes(filters.excludeConnectingAirports)) {
     parts.push(pBytes(16, code));
   }
-  if (filters.minLayoverMinutes !== undefined) {
+  if (filters.minLayoverMinutes != null) {
     parts.push(pInt(17, filters.minLayoverMinutes));
   }
-  if (filters.maxLayoverMinutes !== undefined) {
+  if (filters.maxLayoverMinutes != null) {
     parts.push(pInt(18, filters.maxLayoverMinutes));
   }
   if (filters.lessEmissionsOnly) {
@@ -209,7 +209,7 @@ export function buildTfs(params: SearchUrlParams): string {
 
   parts.push(pInt(9, CABINS[params.cabin ?? "economy"]));
 
-  if (params.maxPrice !== undefined) {
+  if (params.maxPrice != null) {
     parts.push(pInt(12, params.maxPrice));
   }
   const carryOn = params.carryOnBags ?? 0;

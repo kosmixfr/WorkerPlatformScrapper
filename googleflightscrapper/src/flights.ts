@@ -232,7 +232,11 @@ async function fetchShoppingViaPage(
     try {
       await session.loadUrl(page, url);
       const results = page.locator(RESULTS_SELECTOR).first();
-      const empty = page.getByText(/^\s*No (\w+ )?flights found\s*$/i).filter({ visible: true });
+      const empty = page
+        .getByText(
+          /^\s*(No (\w+ )?flights found|No options matching your (filters|search)|No results returned\.?|No matching flights)\s*$/i,
+        )
+        .filter({ visible: true });
       const failure = page.getByText("Oops, something went wrong").filter({ visible: true });
 
       for (let attempt = 0; attempt < 2; attempt++) {
