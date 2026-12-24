@@ -1,14 +1,16 @@
 # Worker SNCF Connect pour PlatformScrapper
 
 Worker **TypeScript** (Bun, [`@warm-scraper/container-sdk`](../.claude/skills/warm-worker/SKILL.md))
-qui garde un Chromium furtif [CloakBrowser](https://www.npmjs.com/package/cloakbrowser)
-ouvert sur sncf-connect.com, affiché sur un écran virtuel (Xvfb), et interroge
-l'API interne du site depuis cette page.
+qui garde un Firefox furtif [Camoucat](https://www.npmjs.com/package/camoucat)
+(ex-Camoufox) ouvert sur sncf-connect.com, affiché sur un écran virtuel (Xvfb),
+et interroge l'API interne du site depuis cette page.
 
-Empreinte du navigateur (`src/session.ts`) : CloakBrowser, un Chromium patché au
-niveau binaire (empreinte cohérente, annonce Windows par défaut sous Linux sans
-surcharge CDP), fenêtre non bridée, fuseau et langue réglés par drapeaux binaires
-(`Europe/Paris`, `fr-FR`) plutôt que par émulation Playwright.
+Empreinte du navigateur (`src/session.ts`) : Camoucat, un Firefox patché avec
+une empreinte cohérente gérée par le paquet (OS Windows annoncé depuis Linux,
+écran, polices, WebGL, sans surcharge CDP), fenêtre non bridée, langue `fr-FR`
+et fuseau `Europe/Paris`. WebRTC est bloqué lorsqu'un proxy est utilisé ; le
+géo-IP automatique du paquet est désactivé pour figer l'identité française sans
+requête supplémentaire via le proxy.
 
 ## Fonctions
 
@@ -58,6 +60,9 @@ filment la page du navigateur (WebM) pendant la recherche. L'enregistrement est
 stocké dans le KV store (`videos/<uuid>.webm`) et `videoUrl` donne son lien
 public, valable 1 h. Si l'enregistrement, le stockage KV ou la génération de
 l'URL publique échoue, la recherche réussit quand même avec `videoUrl: null`.
+Le rendu WebM utilise le ffmpeg fourni par Playwright (`install ffmpeg`), déjà
+installé dans l'image ; hors image, l'installer avec
+`bun node_modules/playwright-core/cli.js install ffmpeg`.
 
 ## Construction et lancement
 
@@ -71,22 +76,19 @@ passer `"context": "sncfconnectscrapper"`. Aucun compte SNCF n'est nécessaire.
 
 Variables d'environnement d'exécution de l'instance :
 
-- `CLOAKBROWSER_LICENSE_KEY` (obligatoire) : clé de licence CloakBrowser, gratuite
-  sur <https://cloakbrowser.dev/free> ou via `npx cloakbrowser login`. Le paquet
-  télécharge son binaire (~200 Mo) au premier lancement et le met en cache dans
-  `~/.cloakbrowser` ; `start.sh` le précharge au démarrage quand la clé est
-  présente. La clé gratuite autorise une seule session simultanée (un worker
-  n'ouvre qu'un navigateur à la fois).
 - `CAPSOLVER_API_KEY` (facultative) : pour laisser CapSolver résoudre les CAPTCHA
   DataDome.
+- `SNCF_PROFILE_DIR` (facultative, défaut `/tmp/sncf-profile`) : profil Firefox
+  persistant de Camoucat.
 
-Ces clés sont lues au moment où elles servent, jamais intégrées à l'image.
+L'image précharge le navigateur Camoucat, sa base geoip et son modèle d'empreinte
+dans `~/.cache/camoucat` ; `start.sh` refait ce préchargement au démarrage s'il
+manque. Aucune clé de licence n'est nécessaire.
 
 Essai sans la plateforme :
 
 ```bash
 docker run --rm --shm-size=256m \
-  -e CLOAKBROWSER_LICENSE_KEY="$CLOAKBROWSER_LICENSE_KEY" \
   -e CAPSOLVER_API_KEY="$CAPSOLVER_API_KEY" \
   sncf-connect-worker:latest \
   sh start.sh bun run src/smoke.ts Paris Lyon 2027-01-16   # ou 2027-01 pour un mois
@@ -96,9 +98,11 @@ Vérification des types : `bun install && bun run check`.
 
 ## Limites
 
-- **Licence CloakBrowser** : sans `CLOAKBROWSER_LICENSE_KEY`, le navigateur refuse
-  de démarrer. Valider la clé et télécharger le binaire exigent de joindre
-  `cloakbrowser.dev` ; le binaire est ensuite mis en cache localement.
+- **Téléchargement Camoucat** : le navigateur (~200 Mo), la base geoip et le modèle
+  d'empreinte sont récupérés depuis les releases GitHub de Camoucat (et mis en
+  cache dans `~/.cache/camoucat`). L'image les précharge à la construction ; sans
+  accès réseau au démarrage, le préchargement de `start.sh` échoue mais le premier
+  appel peut réessayer si le réseau est disponible.
 - **CAPTCHA et blocage** : SNCF Connect est protégé par DataDome. Lorsqu'un
   challenge apparaît, le worker appelle l'API CapSolver (`DatadomeSliderTask`)
   avec l'URL du challenge, le user-agent du navigateur et son proxy, puis

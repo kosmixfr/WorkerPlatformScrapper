@@ -8,8 +8,8 @@
   },
   "dependencies": {
     "@warm-scraper/container-sdk": "^0.1.0",
-    "cloakbrowser": "0.8.1",
-    "playwright-core": "1.65.2"
+    "camoucat": "0.5.12",
+    "playwright-core": "1.62.1"
   },
   "devDependencies": {
     "@types/bun": "latest",

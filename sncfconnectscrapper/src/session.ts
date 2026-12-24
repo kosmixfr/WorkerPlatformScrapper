@@ -1,20 +1,20 @@
 /**
- * Un seul Chromium furtif (CloakBrowser) gardé « chaud » sur sncf-connect.com.
+ * Un seul Firefox furtif (Camoucat, ex-Camoufox) gardé « chaud » sur sncf-connect.com.
  *
- * CloakBrowser remplace Patchright/Chrome : Chromium patché au niveau binaire,
- * avec une empreinte cohérente (dont l'annonce Windows depuis Linux) sans
- * surcharge CDP. Les appels à l'API interne du site partent de la page elle-même :
- * ils portent ses cookies, sa clé publique `x-bff-key` (relevée au chargement,
- * jamais écrite dans le code) et passent par la protection DataDome comme ceux
- * du site. Un CAPTCHA DataDome est résolu par CapSolver (`CAPSOLVER_API_KEY`),
- * dont le cookie est réinjecté dans le navigateur ; sans clé ou sans proxy, la
- * page reste ouverte pour une résolution à la main via noVNC.
+ * Camoucat fournit un Firefox patché avec une empreinte cohérente (OS, écran,
+ * polices, WebGL, fuseau, langue) sans surcharge CDP. Les appels à l'API interne
+ * du site partent de la page elle-même : ils portent ses cookies, sa clé
+ * publique `x-bff-key` (relevée au chargement, jamais écrite dans le code) et
+ * passent par la protection DataDome comme ceux du site. Un CAPTCHA DataDome est
+ * résolu par CapSolver (`CAPSOLVER_API_KEY`), dont le cookie est réinjecté dans
+ * le navigateur ; sans clé ou sans proxy, la page reste ouverte pour une
+ * résolution à la main via noVNC.
  */
 
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { launchPersistentContext } from "cloakbrowser";
+import { Camoucat } from "camoucat";
 import type { BrowserContext, Page } from "playwright-core";
 
 import { capSolverProxy, parseDataDomeCookie, solveDataDome } from "./capsolver";
@@ -94,22 +94,24 @@ export class SncfSession {
     await this.close();
     this.proxy = proxy;
     this.blocked = false;
-    // CloakBrowser fournit son propre Chromium furtif (téléchargé et mis en cache dans ~/.cloakbrowser) :
-    // empreinte cohérente, annonce Windows par défaut sous Linux, sans surcharge CDP détectable.
-    // La clé de licence est lue dans CLOAKBROWSER_LICENSE_KEY par le paquet.
-    const context = await launchPersistentContext({
-      userDataDir: process.env.SNCF_PROFILE_DIR ?? "/tmp/sncf-profile",
+    // Camoucat fournit son propre Firefox furtif (téléchargé et mis en cache dans
+    // ~/.cache/camoucat) : empreinte cohérente annonçant Windows depuis Linux,
+    // sans surcharge CDP détectable. Le fuseau et la langue sont fixés sur la
+    // France ; on renonce au géo-IP automatique du paquet pour ne pas dépendre
+    // d'une requête via le proxy, et on bloque WebRTC quand un proxy est utilisé.
+    const context = await Camoucat({
+      persistent_context: true,
+      user_data_dir: process.env.SNCF_PROFILE_DIR ?? "/tmp/sncf-profile",
       headless: false,
+      os: "windows",
       locale: "fr-FR",
-      timezone: "Europe/Paris",
-      args: [
-        "--disable-dev-shm-usage",
-        `--window-size=${WINDOW.width},${WINDOW.height}`,
-        // Évite que WebRTC révèle l'IP réelle du conteneur quand le trafic passe par un proxy.
-        ...(proxy ? ["--webrtc-ip-handling-policy=disable_non_proxied_udp"] : []),
-      ],
-      ...(proxy ? { proxy } : {}),
-      launchOptions: { timeout: 30_000 },
+      config: { timezone: "Europe/Paris" },
+      window: [WINDOW.width, WINDOW.height],
+      geoip: false,
+      ...(proxy ? { proxy, block_webrtc: true } : {}),
+      // Configuration volontairement figée sur la France, indépendamment du proxy.
+      i_know_what_im_doing: true,
+      timeout: 30_000,
     });
     this.context = context;
     context.on("close", () => {
